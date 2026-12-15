@@ -1,3 +1,9 @@
+## Murmel 1.2.0
+
+- **Text beim Sprechen an der Schreibmarke:** Beim Diktieren erscheint schon während des Sprechens grau und kursiv, was du sagst, genau dort, wo der Text eingefügt wird. Beim Loslassen ersetzt ihn der fertige Text. Findet Murmel die Schreibmarke nicht (manche Apps verraten sie nicht), erscheint der Text über der Island. Abschaltbar unter Einstellungen → „Text beim Sprechen zeigen“.
+- **Schneller fertig nach dem Loslassen:** Murmel wandelt fertige Sätze schon um, während du noch sprichst, und schneidet dafür an Sprechpausen. Nach dem Loslassen bleibt nur das letzte Stück übrig, statt die ganze Aufnahme. Je länger das Diktat, desto größer der Gewinn.
+- **Weniger Speicher im Leerlauf:** Das Sprachmodell läuft in einem eigenen Prozess und wird nach 5 Minuten ohne Diktat beendet. Das gibt Arbeits- und Grafikspeicher frei. Beim nächsten Diktat lädt es neu, während du schon sprichst. Bei kurzen Diktaten direkt nach der Pause dauert das erste Ergebnis dadurch ein paar Sekunden länger. Die Zeit ist einstellbar (2, 5, 15 oder 30 Minuten, oder nie).
+
 ## Murmel 1.1.2
 
 - **Live-Transkript in Notiz-Sitzungen:** Der Text erscheint, während er gesprochen wird, nicht erst nach der Sprechpause. Im Startdialog lässt sich das pro Sitzung abschalten. Fertige Abschnitte haben Vorrang: Hängt das Transkript hinterher, pausiert der Live-Text.
@@ -37,4 +43,4 @@ Die Notizen-Aufnahme ist jetzt für lange Online-Vorlesungen gebaut: zuverlässi
 Die KI-Zusammenfassung ist vorerst ausgeblendet.
 
 ### Installation
-`Murmel-Setup-1.1.2.exe` herunterladen und starten. Bestehende Accounts, Verläufe und Einstellungen bleiben erhalten. Der Installer ist nicht signiert: Windows-Warnung mit *Weitere Informationen → Trotzdem ausführen* bestätigen.
+`Murmel-Setup-1.2.0.exe` herunterladen und starten. Bestehende Accounts, Verläufe und Einstellungen bleiben erhalten. Der Installer ist nicht signiert: Windows-Warnung mit *Weitere Informationen → Trotzdem ausführen* bestätigen.

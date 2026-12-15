@@ -26,12 +26,14 @@ Murmel ist ein Klon von Wispr Flow mit demselben Workflow, aber ohne Abo und ohn
 
 - **Kostenlos:** keine Konten bei Drittanbietern, keine Abos, keine Limits.
 - **Lokal:** deine Stimme verlässt deinen PC nicht.
-- **Schnell:** [faster-whisper](https://github.com/SYSTRAN/faster-whisper) hält das Modell auf der NVIDIA-GPU (CUDA) warm. Ein kurzer Satz ist meist nach etwa einer Sekunde eingefügt.
+- **Schnell:** [faster-whisper](https://github.com/SYSTRAN/faster-whisper) rechnet auf der NVIDIA-GPU (CUDA) und wandelt fertige Sätze schon um, während du noch sprichst. Nach dem Loslassen fehlt meist nur noch das letzte Stück.
+- **Sparsam:** Nach 5 Minuten ohne Diktat gibt Murmel den Speicher des Sprachmodells frei und lädt es beim nächsten Diktat neu, während du sprichst.
 - **Überall:** Murmel schreibt in das Fenster, das gerade aktiv ist – Browser, Mail, Editor, Chat, Textverarbeitung.
 
 ## Funktionen
 
 - **Diktieren per Taste:** Diktier-Taste (Standard: *Caps Lock*) halten, sprechen, loslassen.
+- **Text beim Sprechen:** Was du sagst, erscheint schon während des Sprechens grau und kursiv an der Schreibmarke.
 - **Freihand-Modus:** Taste kurz antippen für dauerhafte Aufnahme, erneut tippen beendet sie.
 - **Automatische Bereinigung:** Füllwörter wie „äh“ werden entfernt.
 - **Sprachbefehle:** „neue Zeile“ und „neuer Absatz“ werden als Formatierung umgesetzt.
@@ -116,6 +118,8 @@ Alle Einstellungen findest du im Dashboard unter **Einstellungen**. Sie werden p
 | `language` | `de` | Sprache der Spracherkennung |
 | `model` | `large-v3-turbo` | Whisper-Modell (`tiny` bis `large-v3`) |
 | `device` | `auto` | `auto`, `cuda` oder `cpu` |
+| `model_idle_unload_min` | `5` | Sprachmodell nach so vielen Minuten ohne Diktat entladen, `0` = nie |
+| `dictation_live_text` | `true` | Text beim Sprechen grau und kursiv an der Schreibmarke zeigen |
 | `remove_fillers` | `true` | Füllwörter entfernen |
 | `duck_audio` | `true` | Systemlautstärke beim Diktieren absenken |
 | `llm.enabled` | `false` | KI-Feinschliff über LM Studio |

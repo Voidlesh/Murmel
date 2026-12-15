@@ -1,4 +1,4 @@
-"""faster-whisper wrapper that keeps the model warm on the GPU (CPU fallback)."""
+"""faster-whisper wrapper that keeps the model warm on the GPU (CPU fallback). Runs inside the model process (sttproc)."""
 from __future__ import annotations
 
 import logging
@@ -7,10 +7,11 @@ import site
 import sys
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+from .sttproc import MAX_CONTEXT_CHARS, SttResult
 
 log = logging.getLogger(__name__)
 
@@ -46,13 +47,6 @@ _register_cuda_dlls()
 from faster_whisper import WhisperModel  # noqa: E402  (needs the DLL paths above)
 
 
-@dataclass(frozen=True)
-class SttResult:
-    text: str
-    language: str
-    process_ms: int
-
-
 class Transcriber:
     def __init__(self, model_name: str, device: str = "auto") -> None:
         self.model_name = model_name
@@ -83,16 +77,19 @@ class Transcriber:
 
     def transcribe(
         self, audio: np.ndarray, language: str | None, beam_size: int, vocabulary: list[str], strict: bool = False,
+        context: str = "",
     ) -> SttResult:
-        """strict: drop pieces Whisper itself marks as no speech or as a loop (long recordings with music/silence)."""
+        """strict: drop pieces Whisper itself marks as no speech or as a loop (long recordings with music/silence).
+        context: the text spoken just before this audio, so a dictation cut at a pause reads as one text."""
         with self._lock:  # live previews and the final text may run at the same time, the model is not thread-safe
-            return self._transcribe(audio, language, beam_size, vocabulary, strict)
+            return self._transcribe(audio, language, beam_size, vocabulary, strict, context)
 
     def _transcribe(
         self, audio: np.ndarray, language: str | None, beam_size: int, vocabulary: list[str], strict: bool = False,
+        context: str = "",
     ) -> SttResult:
         started = time.perf_counter()
-        prompt = ", ".join(vocabulary[:MAX_PROMPT_WORDS]) or None
+        prompt = build_prompt(vocabulary, context)
         segments, info = self._model.transcribe(
             audio,
             language=None if language in (None, "", "auto") else language,
@@ -106,6 +103,16 @@ class Transcriber:
         )
         text = " ".join(s.text.strip() for s in segments if not (strict and is_unreliable(s))).strip()
         return SttResult(text, info.language, int((time.perf_counter() - started) * 1000))
+
+
+def build_prompt(vocabulary: list[str], context: str = "") -> str | None:
+    """Whisper's initial prompt: the user's words first, then the end of what was said before this audio."""
+    words = ", ".join(vocabulary[:MAX_PROMPT_WORDS])
+    tail = context.strip()[-MAX_CONTEXT_CHARS:]
+    if tail and len(context.strip()) > MAX_CONTEXT_CHARS:
+        tail = tail.split(" ", 1)[-1]  # no cut-off word at the start
+    prompt = f"{words}. {tail}" if words and tail else words or tail
+    return prompt or None
 
 
 def is_unreliable(segment) -> bool:

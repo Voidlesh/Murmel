@@ -29,6 +29,8 @@ for package in COLLECTED_PACKAGES:
     hiddenimports += pkg_hidden
 for package in CUDA_PACKAGES:
     binaries += collect_dynamic_libs(package)
+# the model runs in a child process of the same exe; engine.server itself no longer imports these
+hiddenimports += ["engine.stt", "engine.sttproc"]
 
 a = Analysis(
     [str(ROOT / "packaging" / "engine_entry.py")],

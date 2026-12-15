@@ -117,16 +117,26 @@ function hideCopyPanel() {
 
 on('copy_panel', (msg) => showCopyPanel(msg.text));
 
-// ---- live dictation: the text so far, shown while the key is held ----
+// ---- live dictation: grey text at the text cursor while the key is held ----
+// main.js draws it in its own window next to the caret; without a known caret it shows above the pill instead
 const livePanel = document.getElementById('live-panel');
 const liveText = document.getElementById('live-text');
-on('dictation_preview', (msg) => {
-  if (!msg.text) {
-    livePanel.classList.remove('open');
-    setTimeout(() => { if (!livePanel.classList.contains('open')) livePanel.hidden = true; }, COPY_CLOSE_MS);
+
+function hideLivePanel() {
+  livePanel.classList.remove('open');
+  setTimeout(() => { if (!livePanel.classList.contains('open')) livePanel.hidden = true; }, COPY_CLOSE_MS);
+}
+
+on('dictation_live', (msg) => {
+  const text = [msg.text, msg.tail].filter(Boolean).join(' ');
+  if (text && msg.anchor) {
+    window.murmel.showGhost(msg);
+    hideLivePanel();
     return;
   }
-  liveText.textContent = msg.text;
+  window.murmel.showGhost(null);
+  if (!text) { hideLivePanel(); return; }
+  liveText.textContent = text;
   liveText.scrollTop = liveText.scrollHeight; // the newest words stay in view
   livePanel.hidden = false;
   requestAnimationFrame(() => requestAnimationFrame(() => livePanel.classList.add('open')));
@@ -181,7 +191,13 @@ on('level', (msg) => {
   bubble.classList.toggle('mic-active', msg.value > MIC_ACTIVE_LEVEL);
 });
 on('notice', (msg) => showTooltip(msg.text));
-on('connection', (up) => { if (!up) { engineState = 'loading'; render(); } });
+on('connection', (up) => {
+  if (up) return;
+  engineState = 'loading';
+  render();
+  window.murmel.showGhost(null); // an engine that went away sends no clear message
+  hideLivePanel();
+});
 
 // The window ignores the mouse except over the hot area (pill + padding).
 hotArea.addEventListener('mouseenter', () => {
