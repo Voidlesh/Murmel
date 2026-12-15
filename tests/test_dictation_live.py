@@ -229,7 +229,7 @@ def test_an_idle_model_is_unloaded_after_the_chosen_minutes(engine, monkeypatch)
 
     async def scenario():
         task = asyncio.create_task(engine._idle_unload_loop())
-        await wait_for(lambda: engine.transcriber.asked)
+        await wait_for(lambda: "pausiert" in engine.state_detail)  # the state is set after the unload returns
         task.cancel()
 
     asyncio.run(scenario())
