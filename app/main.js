@@ -164,6 +164,97 @@ function createOverlay() {
   screen.on('display-removed', placeOverlay);
 }
 
+// ---- live text at the text cursor while dictating (the ghost window) ----
+const GHOST_KEEP_MS = 60 * 1000; // a hidden ghost window is closed after this, so it costs no memory between dictations
+const GHOST_MIN_WIDTH = 240;
+const GHOST_MAX_WIDTH = 640;
+const GHOST_EDGE_GAP = 8;
+let ghostWindow = null;
+let ghostTarget = null; // caret and work area in DIP for the text shown right now
+let ghostPending = null; // the newest text, sent once the window has loaded
+let ghostCloseTimer = null;
+
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+function createGhost() {
+  ghostWindow = new BrowserWindow({
+    width: 10,
+    height: 10,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    movable: false,
+    focusable: false, // never take the focus away from the field the text goes into
+    skipTaskbar: true,
+    hasShadow: false,
+    alwaysOnTop: true,
+    show: false,
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true },
+  });
+  ghostWindow.setAlwaysOnTop(true, 'screen-saver');
+  ghostWindow.setIgnoreMouseEvents(true);
+  ghostWindow.loadFile(path.join(__dirname, 'renderer', 'ghost.html'));
+  ghostWindow.webContents.on('did-finish-load', sendGhostText);
+  ghostWindow.on('closed', () => { ghostWindow = null; });
+}
+
+function sendGhostText() {
+  if (!ghostWindow || ghostWindow.webContents.isLoading() || !ghostPending) return;
+  ghostWindow.webContents.send('ghost:text', ghostPending);
+  ghostPending = null;
+}
+
+// the engine reports the caret in physical screen pixels; Electron places windows in DIP
+function caretToDip([x, y, width, height]) {
+  const rect = { x, y, width, height };
+  return process.platform === 'win32' ? screen.screenToDipRect(null, rect) : rect;
+}
+
+const validAnchor = (anchor) => Array.isArray(anchor) && anchor.length === 4 && anchor.every(Number.isFinite);
+
+function updateGhost(payload) {
+  const text = String(payload?.text || '');
+  const tail = String(payload?.tail || '');
+  if (!payload || !validAnchor(payload.anchor) || !(text || tail)) { hideGhost(); return; }
+  clearTimeout(ghostCloseTimer);
+  if (!ghostWindow) createGhost();
+  const caret = caretToDip(payload.anchor);
+  const area = screen.getDisplayNearestPoint({ x: Math.round(caret.x), y: Math.round(caret.y) }).workArea;
+  ghostTarget = { caret, area };
+  ghostPending = {
+    text,
+    tail,
+    fontSize: clamp(Math.round(caret.height * 0.75), 12, 28), // about the size of the text around the caret
+    maxWidth: clamp(Math.round(area.x + area.width - caret.x - GHOST_EDGE_GAP), GHOST_MIN_WIDTH, GHOST_MAX_WIDTH),
+  };
+  sendGhostText();
+}
+
+// the ghost renderer measured its text: the window takes exactly that size, starting right after the caret
+function placeGhost(size) {
+  if (!ghostWindow || !ghostTarget) return;
+  const { caret, area } = ghostTarget;
+  const width = clamp(Math.ceil(Number(size?.width) || 0), 1, GHOST_MAX_WIDTH + 8);
+  const height = clamp(Math.ceil(Number(size?.height) || 0), 1, area.height);
+  const lineHeight = Number(size?.lineHeight) || caret.height;
+  let x = Math.round(caret.x + caret.width + 1);
+  let y = Math.round(caret.y + (caret.height - lineHeight) / 2); // first line on the caret's line
+  x = clamp(x, area.x, area.x + area.width - width);
+  if (y + height > area.y + area.height) y = Math.round(caret.y - height - 2); // no room below: grow upward
+  y = clamp(y, area.y, area.y + area.height - height);
+  ghostWindow.setBounds({ x, y, width, height });
+  if (!ghostWindow.isVisible()) ghostWindow.showInactive();
+}
+
+function hideGhost() {
+  ghostTarget = null;
+  ghostPending = null;
+  if (!ghostWindow) return;
+  if (ghostWindow.isVisible()) ghostWindow.hide();
+  clearTimeout(ghostCloseTimer);
+  ghostCloseTimer = setTimeout(() => { if (ghostWindow && !ghostTarget) ghostWindow.destroy(); }, GHOST_KEEP_MS);
+}
+
 function createTray() {
   tray = new Tray(nativeImage.createFromPath(ICON_PATH).resize({ width: 16, height: 16 }));
   tray.setToolTip('Murmel');
@@ -412,6 +503,8 @@ function registerIpc() {
     return dock;
   });
   ipcMain.on('overlay:menu', () => islandContextMenu().popup({ window: overlayWindow }));
+  ipcMain.on('ghost:update', (_e, payload) => updateGhost(payload));
+  ipcMain.on('ghost:size', (_e, size) => placeGhost(size));
   ipcMain.handle('app:get-autostart', autostartEnabled);
   ipcMain.handle('app:set-autostart', (_e, enabled) => setAutostart(enabled));
   ipcMain.handle('app:open-data-dir', () => shell.openPath(path.join(app.getPath('appData'), 'Murmel')));

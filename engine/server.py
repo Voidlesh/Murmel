@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -20,6 +20,7 @@ from .accounts import AccountStore, AuthError
 from .hotkey import HotkeyController, validate_hotkey
 from .sessions import Segment, Segmenter
 from .store import Store
+from .sttproc import SttService, convert_in_child
 
 log = logging.getLogger(__name__)
 
@@ -144,25 +145,58 @@ def _wav_seconds(path: Path) -> float:
 
 
 def _convert_to_wav(source: Path, target: Path) -> float:
-    """Any audio or video file to 16 kHz mono WAV (PyAV via faster-whisper). Returns the duration in seconds."""
-    from faster_whisper.audio import decode_audio
-
-    samples = decode_audio(str(source), sampling_rate=audio.SAMPLE_RATE)
-    writer = audio.WavWriter(target)
-    try:
-        for i in range(0, samples.size, audio.SAMPLE_RATE * 30):
-            writer.write(samples[i:i + audio.SAMPLE_RATE * 30])
-    finally:
-        writer.close()
-    return samples.size / audio.SAMPLE_RATE
+    """Any audio or video file to 16 kHz mono WAV (decoded in a child process). Returns the duration in seconds."""
+    convert_in_child(source, target)
+    return _wav_seconds(target)
 SESSION_TICK_S = 1.0  # how often the live audio is taken from the recorder
 PREVIEW_INTERVAL_S = 0.5  # pause between live previews, one pass on the GPU takes about 0.7 s with the large model
 PREVIEW_WINDOW_S = 10.0  # a preview only transcribes the newest seconds, so it stays cheap
 PREVIEW_MIN_S = 1.0  # shorter speech is too little to show
 PREVIEW_MAX_LAG_S = 3.0  # while finished segments wait this long for the model, previews pause: the final text has priority
-DICTATION_PREVIEW_MAX_S = 30.0  # a held key rarely lasts longer, the preview shows the newest part of it
+DICTATION_TICK_S = 0.25  # how often the audio of a held key is cut and handed to the model
+DICTATION_SEGMENT_MIN_S = 3.0  # dictation pieces are shorter than lecture segments, so text appears while speaking
+DICTATION_SEGMENT_MAX_S = 12.0  # without a pause the piece is cut at the quietest moment before this
+DICTATION_PAUSE_S = 0.5  # a pause this long ends a dictation piece
+DICTATION_PREVIEW_WINDOW_S = 12.0  # the provisional text covers the whole part that is not cut yet
+MIN_PIECE_S = 0.1  # shorter rests of a dictation are not worth a model pass
+IDLE_CHECK_S = 15.0  # how often the idle model is checked for unloading
 LEVEL_INTERVAL_S = 0.1  # mean of the scaled block levels per window
 ALLOWED_ORIGINS = {None, "null", "file://"}
+
+
+@dataclass
+class _Dictation:
+    """One dictation while the key is held: the audio is cut at pauses and the finished pieces are transcribed while
+    the user still speaks, so releasing the key only waits for the last piece."""
+
+    segmenter: Segmenter
+    live: bool  # show the text at the text cursor
+    chunks: list[np.ndarray] = field(default_factory=list)  # the whole recording, for the WAV file
+    pending: list[Segment] = field(default_factory=list)  # cut, not transcribed yet
+    texts: list[str] = field(default_factory=list)  # transcribed pieces in order
+    tail: str = ""  # provisional text of the part that is not cut yet
+    language: str = ""
+    anchor: list[int] | None = None  # text cursor [x, y, w, h] in screen pixels
+    anchor_tries: int = 0
+    last_preview: float = 0.0
+    failed: bool = False  # a piece failed while speaking; the rest waits for the release
+    error: str = ""  # a piece failed after the release; the rest was pasted anyway
+    stopping: bool = False
+    task: asyncio.Task | None = None
+
+    def feed(self, samples: np.ndarray) -> None:
+        if samples.size:
+            self.chunks.append(samples)
+            self.pending.extend(self.segmenter.feed(samples))
+
+    @property
+    def text(self) -> str:
+        return " ".join(t for t in self.texts if t)
+
+
+def _new_dictation(live: bool) -> _Dictation:
+    segmenter = Segmenter(min_s=DICTATION_SEGMENT_MIN_S, max_s=DICTATION_SEGMENT_MAX_S, pause_s=DICTATION_PAUSE_S)
+    return _Dictation(segmenter, live)
 
 
 class Engine:
@@ -198,7 +232,8 @@ class Engine:
             on_hands_free=lambda: None,
         )
         self.session_id: int | None = None
-        self._dictation_preview: asyncio.Task | None = None
+        self._dictation: _Dictation | None = None
+        self._prefetch: asyncio.Task | None = None
         self._session_running = False
         self._session_task: asyncio.Task | None = None
         self._session_levels_task: asyncio.Task | None = None
@@ -208,6 +243,7 @@ class Engine:
     # --- lifecycle ---------------------------------------------------------
     async def run(self) -> None:
         self.loop = asyncio.get_running_loop()
+        output.enable_dpi_awareness()
         async with websockets.serve(self._handle_client, HOST, PORT, max_size=2**22):
             log.info("Engine lauscht auf ws://%s:%d", HOST, PORT)
             remembered = self.accounts.remembered()
@@ -217,6 +253,7 @@ class Engine:
             self._configure_session_hotkey()
             await asyncio.to_thread(self.ducker.recover_leftover)
             asyncio.create_task(self._level_pump())
+            asyncio.create_task(self._idle_unload_loop())
             await self._load_model()
             await asyncio.Future()
 
@@ -263,17 +300,18 @@ class Engine:
             raise ValueError("Bitte beende zuerst die laufende Sitzung")
 
     async def _load_model(self) -> None:
-        from .stt import Transcriber  # heavy import, keep server responsive first
-
+        """Start the model process for the current model; an older one keeps serving until the new one is ready."""
         await self._set_state("loading", "Sprachmodell wird geladen …")
+        service = SttService(self.settings["model"], self.settings["device"])
         try:
-            self.transcriber = await asyncio.to_thread(
-                Transcriber, self.settings["model"], self.settings["device"]
-            )
+            await asyncio.to_thread(service.load)
         except Exception as exc:  # noqa: BLE001
             log.exception("Modell konnte nicht geladen werden")
             await self._set_state("error", f"Modell-Fehler: {exc}")
             return
+        old, self.transcriber = self.transcriber, service
+        if old is not None and hasattr(old, "unload"):
+            await asyncio.to_thread(old.unload)
         await self._set_state("idle", f"{self.transcriber.model_name} · {self.transcriber.device.upper()}")
         if self._stt_info()["fallback"]:
             await self.broadcast({
@@ -281,6 +319,48 @@ class Engine:
                 "text": "Achtung: Die Grafikkarte ist nicht nutzbar. Murmel nutzt das kleine CPU-Modell, "
                         "Transkripte werden ungenauer. NVIDIA-Treiber prüfen.",
             })
+
+    def _model_ready(self) -> bool:
+        """True when a transcription can start right away, without loading the model first."""
+        return self.transcriber is not None and getattr(self.transcriber, "loaded", True)
+
+    def _prefetch_model(self) -> None:
+        """Load an unloaded model in the background, so it loads while the user is already speaking."""
+        t = self.transcriber
+        if t is None:
+            return
+        if hasattr(t, "last_used"):
+            t.last_used = time.monotonic()  # in use now, the idle check must not end it
+        if getattr(t, "loaded", True) or self._prefetch and not self._prefetch.done():
+            return
+        self._prefetch = asyncio.create_task(self._prefetch_run(t))
+
+    @staticmethod
+    async def _prefetch_run(t) -> None:
+        try:
+            await asyncio.to_thread(t.load)
+        except Exception:  # noqa: BLE001 - the transcription that needs it reports the error
+            log.exception("Sprachmodell konnte nicht geladen werden")
+
+    async def _idle_unload_loop(self) -> None:
+        """Ends the model process after the chosen idle time, so Murmel uses little memory while not dictating."""
+        while True:
+            await asyncio.sleep(IDLE_CHECK_S)
+            try:
+                minutes = float(self.settings.get("model_idle_unload_min") or 0)
+                t = self.transcriber
+                if minutes <= 0 or t is None or not hasattr(t, "unload_if_idle") or not t.loaded:
+                    continue
+                if self.recorder.active or self.session_id is not None or self._jobs or self.state not in ("idle", "error"):
+                    continue
+                if not await asyncio.to_thread(t.unload_if_idle, minutes * 60):
+                    continue
+                if self.recorder.active or self.session_id is not None:
+                    self._prefetch_model()  # started while the model was ending: load it again right away
+                elif self.state == "idle":
+                    await self._set_state("idle", "Sprachmodell pausiert, lädt beim nächsten Diktat")
+            except Exception:  # noqa: BLE001 - the check runs again next time
+                log.exception("Entladen des Sprachmodells fehlgeschlagen")
 
     def _threadsafe(self, coro_fn: Callable[[], Awaitable[None]]) -> None:
         if self.loop:
@@ -315,39 +395,97 @@ class Engine:
             return
         self._started_at = time.monotonic()
         self.hands_free = False
+        self._prefetch_model()
         await self._set_state("recording")
-        if self.settings.get("session_live_preview"):
-            self._dictation_preview = asyncio.create_task(self._dictation_preview_loop())
+        dictation = _new_dictation(bool(self.settings.get("dictation_live_text", True)))
+        dictation.task = asyncio.create_task(self._dictation_loop(dictation))
+        self._dictation = dictation
 
-    async def _dictation_preview_loop(self) -> None:
-        """Shows the text while the key is still held. The pasted text is still transcribed from the full audio at the end."""
-        while True:
-            await asyncio.sleep(PREVIEW_INTERVAL_S)
-            samples = self.recorder.peek(int(DICTATION_PREVIEW_MAX_S * audio.SAMPLE_RATE))
-            text = ""
-            if samples.size >= int(PREVIEW_MIN_S * audio.SAMPLE_RATE) and not audio.is_silent(samples):
-                text = await asyncio.to_thread(self._transcribe_preview, samples)
-            await self.broadcast({"type": "dictation_preview", "text": text})
+    async def _dictation_loop(self, d: _Dictation) -> None:
+        """While the key is held: cut the audio at pauses, transcribe the finished pieces, show the text at the cursor.
+        Finished pieces come first; the provisional text of the newest words only runs when nothing else waits."""
+        if d.live:
+            d.anchor = await asyncio.to_thread(output.caret_rect)
+        while not d.stopping:
+            await asyncio.sleep(DICTATION_TICK_S)
+            if d.stopping:
+                break
+            d.feed(self.recorder.drain())
+            if d.failed:
+                continue
+            try:
+                if d.pending:
+                    await self._dictation_commit(d)
+                elif d.live and self._model_ready() and time.monotonic() - d.last_preview >= PREVIEW_INTERVAL_S:
+                    await self._dictation_preview(d)
+            except Exception:  # noqa: BLE001 - the release transcribes what is left and reports errors
+                log.exception("Zwischentranskription fehlgeschlagen, der Rest folgt beim Loslassen")
+                d.failed = True
 
-    def _transcribe_preview(self, samples: np.ndarray) -> str:
-        return self.transcriber.transcribe(samples, self.settings["language"], 1, []).text.strip()
+    async def _dictation_commit(self, d: _Dictation) -> None:
+        text = await asyncio.to_thread(self._transcribe_piece, d, d.pending[0].samples, self.settings["beam_size"])
+        d.pending.pop(0)  # only after success: a failed piece is tried again on release
+        if text:
+            d.texts.append(text)
+        d.tail = ""  # the provisional text covered this piece; the next preview shows what follows
+        await self._dictation_show(d)
 
-    async def _stop_dictation_preview(self) -> None:
-        task, self._dictation_preview = self._dictation_preview, None
-        if task:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        await self.broadcast({"type": "dictation_preview", "text": ""})
+    async def _dictation_preview(self, d: _Dictation) -> None:
+        d.last_preview = time.monotonic()
+        _start, tail = d.segmenter.pending(int(DICTATION_PREVIEW_WINDOW_S * audio.SAMPLE_RATE))
+        if tail.size < int(PREVIEW_MIN_S * audio.SAMPLE_RATE) or audio.is_silent(tail):
+            return
+        text = await asyncio.to_thread(self._transcribe_piece, d, tail, 1)
+        if d.stopping:
+            return
+        d.tail = text
+        await self._dictation_show(d)
+
+    def _transcribe_piece(self, d: _Dictation, samples: np.ndarray, beam_size: int) -> str:
+        """One part of a dictation, with the text before it as context so the sentence continues across the cut."""
+        if samples.size < int(MIN_PIECE_S * audio.SAMPLE_RATE) or audio.is_silent(samples):
+            return ""
+        vocabulary = self._require_store().vocabulary()
+        context = d.text
+        extra = {"context": context} if context else {}
+        result = self.transcriber.transcribe(samples, self.settings["language"], beam_size, vocabulary, **extra)
+        d.language = result.language or d.language
+        return result.text.strip()
+
+    async def _dictation_show(self, d: _Dictation) -> None:
+        if not d.live or d.stopping:
+            return
+        if d.anchor is None and d.anchor_tries < 1:  # Chromium apps answer only after a first UI Automation query
+            d.anchor_tries += 1
+            d.anchor = await asyncio.to_thread(output.caret_rect)
+            if d.stopping:
+                return
+        tidy = textproc.remove_fillers if self.settings.get("remove_fillers") else str.strip
+        await self.broadcast({
+            "type": "dictation_live", "text": tidy(d.text), "tail": tidy(d.tail), "anchor": d.anchor,
+        })
+
+    async def _end_dictation_loop(self, d: _Dictation) -> None:
+        """Let the loop finish its current step; cancelling it would throw away a piece that is being transcribed."""
+        d.stopping = True
+        if d.task:
+            with contextlib.suppress(Exception):
+                await d.task
+
+    async def _clear_live(self) -> None:
+        await self.broadcast({"type": "dictation_live", "text": "", "tail": "", "anchor": None})
 
     async def _enter_hands_free(self) -> None:
         self.hands_free = True
         await self._set_state(self.state)
 
     async def cancel_recording(self) -> None:
-        await self._stop_dictation_preview()
+        d, self._dictation = self._dictation, None
         if self.recorder.active:
             self.recorder.stop()
+        if d:
+            d.stopping = True  # the loop ends after its current step; Esc does not wait for it
+            await self._clear_live()
         self.ducker.restore()
         self.hotkey.set_recording(False)
         await self._set_state("idle", "Abgebrochen")
@@ -355,21 +493,43 @@ class Engine:
     async def stop_recording(self) -> None:
         if not self.recorder.active:
             return
-        await self._stop_dictation_preview()
-        samples = self.recorder.stop()
+        released = time.perf_counter()
+        d, self._dictation = self._dictation, None
+        d = d or _new_dictation(live=False)
+        d.stopping = True  # before the next await, so the loop takes no more audio
+        d.feed(self.recorder.stop())
         self.ducker.restore()
         self.hotkey.set_recording(False)
+        samples = np.concatenate(d.chunks) if d.chunks else np.zeros(0, dtype=np.float32)
         duration = samples.size / audio.SAMPLE_RATE
         if duration < MIN_DURATION_S or audio.is_silent(samples):
+            await self._clear_live()  # the loop ends on its own, nothing waits for it
             await self._set_state("idle", "Nichts gehört")
             return
-        await self._set_state("processing")
+        await self._set_state("processing", "" if self._model_ready() else "Sprachmodell wird geladen …")
+        await self._end_dictation_loop(d)
+        if last := d.segmenter.flush():
+            d.pending.append(last)
+        loop = asyncio.get_running_loop()
+
+        def clear_before_paste() -> None:  # the grey text must not cover the real one
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(self._clear_live(), loop).result(timeout=0.5)
+
         try:
-            item = await asyncio.to_thread(self._transcribe_and_paste, samples, duration)
+            item = await asyncio.to_thread(self._finish_dictation, d, samples, duration, released, clear_before_paste)
         except Exception as exc:  # noqa: BLE001
             log.exception("Verarbeitung fehlgeschlagen")
+            await self._clear_live()
             await self._set_state("error", f"Fehler: {exc}")
             return
+        await self._clear_live()
+        if item and d.error:
+            await self.broadcast({
+                "type": "notice", "warning": True,
+                "text": f"Ein Teil des Diktats fehlt ({d.error})."
+                        + (" Das Audio ist im Verlauf gespeichert." if item.get("audio_path") else ""),
+            })
         if item:
             await self.broadcast({"type": "transcript", "item": item})
             if not item["pasted"]:
@@ -378,24 +538,60 @@ class Engine:
         else:
             await self._set_state("idle", "Nichts erkannt")
 
+    def _finish_dictation(
+        self, d: _Dictation, samples, duration: float, released: float, before_paste: Callable[[], None] | None = None,
+    ) -> dict[str, Any] | None:
+        """Transcribe what was not done while speaking (usually only the last piece), then paste the whole text.
+        A piece that fails does not cost the others: what was recognized is still pasted, the error is reported."""
+        failure: Exception | None = None
+        while d.pending:
+            try:
+                text = self._transcribe_piece(d, d.pending[0].samples, self.settings["beam_size"])
+            except Exception as exc:  # noqa: BLE001
+                log.exception("Diktat-Stück nicht transkribiert")
+                failure, text = failure or exc, ""
+            d.pending.pop(0)
+            if text:
+                d.texts.append(text)
+        if not d.text:
+            if failure:
+                raise failure
+            return None
+        if failure:
+            d.error = str(failure)
+        return self._deliver(
+            d.text, d.language or self.settings["language"], samples, duration, released, before_paste=before_paste,
+        )
+
     def _transcribe_and_paste(self, samples, duration: float, paste: bool = True) -> dict[str, Any] | None:
+        """The whole recording in one model pass (self-test via api_transcribe_wav)."""
         started = time.perf_counter()
+        s = self.settings
+        result = self.transcriber.transcribe(samples, s["language"], s["beam_size"], self._require_store().vocabulary())
+        if not result.text:
+            return None
+        return self._deliver(result.text, result.language, samples, duration, started, paste)
+
+    def _deliver(
+        self, raw: str, language: str, samples, duration: float, started: float, paste: bool = True,
+        before_paste: Callable[[], None] | None = None,
+    ) -> dict[str, Any] | None:
+        """Text pipeline, paste, history. started: when the user let go, so process_ms is the wait they felt."""
         s = self.settings
         store = self._require_store()
         vocabulary = store.vocabulary()
-        result = self.transcriber.transcribe(samples, s["language"], s["beam_size"], vocabulary)
-        if not result.text:
-            return None
         app, title = self._target
         category = output.categorize(app, title, s["style_apps"])
         processed = pipeline.process(
-            result.text, category, s, store.corrections(), store.snippets(), vocabulary, llm.polish,
+            raw, category, s, store.corrections(), store.snippets(), vocabulary, llm.polish,
             style.build_context(store.style_edits(category)),
         )
         if not processed.text:
             return None
         pasted = paste and not (s["copy_fallback"] and not output.focused_text_input())
         if pasted:
+            if before_paste:
+                before_paste()
             output.paste_text(processed.text, s["restore_clipboard"])
         audio_path = None
         if s["keep_audio"] and self.account_dir:
@@ -403,10 +599,10 @@ class Engine:
             audio.save_wav(samples, path)
             audio_path = str(path)
         item = store.add_transcript({
-            "raw_text": result.text, "text": processed.text, "words": textproc.count_words(processed.text),
+            "raw_text": raw, "text": processed.text, "words": textproc.count_words(processed.text),
             "duration_s": round(duration, 2), "process_ms": int((time.perf_counter() - started) * 1000),
             "app": app, "window_title": title[:200], "category": category,
-            "language": result.language, "audio_path": audio_path,
+            "language": language, "audio_path": audio_path,
             "fixes_words": processed.fixes_words, "fixes_dict": processed.fixes_dict,
         })
         item["pasted"] = pasted
@@ -508,6 +704,7 @@ class Engine:
         self._live = live
         self._session_running = True
         self.session_hotkey.set_recording(True)
+        self._prefetch_model()
         self._session_task = asyncio.create_task(self._session_loop(live))
         self._session_levels_task = asyncio.create_task(self._session_level_loop(live))
         await self._broadcast_session(session["id"])

@@ -13,6 +13,9 @@ const MODELS = [
   ['small', 'Small – sehr schnell'],
   ['base', 'Base – minimal'],
 ];
+const UNLOAD_OPTIONS = [
+  [2, 'Nach 2 Minuten'], [5, 'Nach 5 Minuten'], [15, 'Nach 15 Minuten'], [30, 'Nach 30 Minuten'], [0, 'Nie'],
+];
 const BROWSER_KEY_NAMES = { Control: 'ctrl', Meta: 'windows', Alt: 'alt', AltGraph: 'alt gr', Shift: 'shift', CapsLock: 'caps lock', ' ': 'space', ScrollLock: 'scroll lock', Pause: 'pause', Insert: 'insert' };
 const MODIFIERS = ['ctrl', 'windows', 'alt', 'shift'];
 
@@ -51,7 +54,7 @@ export function init(el, context) {
         <div class="hotkey-picker"><span class="kbd" id="set-session-label"></span>
           <button class="btn" id="set-session-record"><span class="ic i-keyboard"></span>Aufnehmen</button>
           <button class="btn btn-ghost" id="set-session-clear" title="Sitzungs-Taste entfernen" aria-label="Sitzungs-Taste entfernen"><span class="ic i-x"></span></button></div></div>
-      <div class="setting-row"><div><b>Live-Transkript beim Diktieren</b><p class="hint-text">Zeigt beim Diktieren schon beim Sprechen mit, was du sagst. Für Notiz-Sitzungen wählst du das beim Start. Braucht mehr Rechenleistung.</p></div>
+      <div class="setting-row"><div><b>Text beim Sprechen zeigen</b><p class="hint-text">Schreibt beim Diktieren schon während des Sprechens grau und kursiv an die Schreibmarke, was du sagst. Beim Loslassen kommt der fertige Text. Findet Murmel die Schreibmarke nicht, erscheint der Text über der Island. Braucht etwas mehr Rechenleistung.</p></div>
         <label class="switch"><input type="checkbox" id="set-live"/><i></i></label></div>
       <div class="setting-row"><div><b>Tippen für Freihand-Modus</b><p class="hint-text">Kurzes Antippen startet eine Aufnahme ohne Halten.</p></div>
         <label class="switch"><input type="checkbox" id="set-tap"/><i></i></label></div>
@@ -70,6 +73,8 @@ export function init(el, context) {
       <div class="setting-row"><div><b>Mikrofon</b></div><select class="select narrow" id="set-mic"></select></div>
       <div class="setting-row"><div><b>Sprachmodell</b><p class="hint-text">Wird beim ersten Wechsel einmalig heruntergeladen.</p></div>
         <select class="select narrow" id="set-model">${MODELS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
+      <div class="setting-row"><div><b>Sprachmodell entladen</b><p class="hint-text">Gibt Arbeits- und Grafikspeicher frei, wenn du eine Weile nicht diktierst. Beim nächsten Diktat lädt es neu, während du schon sprichst.</p></div>
+        <select class="select narrow" id="set-unload">${UNLOAD_OPTIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
       <div class="setting-row"><div><b>Rechenwerk</b><p class="hint-text">GPU (CUDA) ist um ein Vielfaches schneller.</p></div>
         <select class="select narrow" id="set-device"><option value="auto">Automatisch</option><option value="cuda">GPU (CUDA)</option><option value="cpu">CPU</option></select></div>
       <div class="setting-row"><div><b>Genauigkeit</b><p class="hint-text">Höhere Beam-Suche = minimal genauer, etwas langsamer.</p></div>
@@ -90,13 +95,14 @@ export function init(el, context) {
     <p class="about hint-text">Murmel · lokal mit faster-whisper · <span id="set-engine"></span></p>`;
 
   bind('#set-name', 'change', (e) => ({ user_name: e.target.value.trim() }));
-  bind('#set-live', 'change', (e) => ({ session_live_preview: e.target.checked }));
+  bind('#set-live', 'change', (e) => ({ dictation_live_text: e.target.checked }));
   bind('#set-tap', 'change', (e) => ({ tap_for_hands_free: e.target.checked }));
   bind('#set-sounds', 'change', (e) => ({ sounds: e.target.checked }));
   bind('#set-duck', 'change', (e) => ({ duck_audio: e.target.checked }));
   bind('#set-lang', 'change', (e) => ({ language: e.target.value }));
   bind('#set-mic', 'change', (e) => ({ mic_device: e.target.value === '' ? null : Number(e.target.value) }));
   bind('#set-model', 'change', (e) => ({ model: e.target.value }), 'Modell wird geladen – das kann beim ersten Mal etwas dauern.');
+  bind('#set-unload', 'change', (e) => ({ model_idle_unload_min: Number(e.target.value) }));
   bind('#set-device', 'change', (e) => ({ device: e.target.value }), 'Modell wird neu geladen …');
   bind('#set-clip', 'change', (e) => ({ restore_clipboard: e.target.checked }));
   bind('#set-copy', 'change', (e) => ({ copy_fallback: e.target.checked }));
@@ -228,13 +234,14 @@ function render() {
   const presets = HOTKEY_PRESETS.includes(s.hotkey) ? HOTKEY_PRESETS : [...HOTKEY_PRESETS, s.hotkey];
   root.querySelector('#set-hotkey-preset').innerHTML = presets
     .map((h) => `<option value="${escapeHtml(h)}" ${h === s.hotkey ? 'selected' : ''}>${escapeHtml(hotkeyLabel(h))}</option>`).join('');
-  root.querySelector('#set-live').checked = s.session_live_preview;
+  root.querySelector('#set-live').checked = s.dictation_live_text;
   root.querySelector('#set-tap').checked = s.tap_for_hands_free;
   root.querySelector('#set-sounds').checked = s.sounds;
   root.querySelector('#set-duck').checked = s.duck_audio;
   root.querySelector('#set-lang').value = s.language;
   root.querySelector('#set-model').value = s.model;
   root.querySelector('#set-device').value = s.device;
+  root.querySelector('#set-unload').value = String(s.model_idle_unload_min);
   root.querySelector('#set-clip').checked = s.restore_clipboard;
   root.querySelector('#set-copy').checked = s.copy_fallback;
   root.querySelector('#set-audio').checked = s.keep_audio;

@@ -21,6 +21,7 @@ DEFAULTS: dict[str, Any] = {
     "language": "de",
     "model": "large-v3-turbo",
     "device": "auto",
+    "model_idle_unload_min": 5,  # end the model process after this many idle minutes, 0 = keep it loaded
     "beam_size": 1,
     "mic_device": None,
     "sounds": True,
@@ -33,7 +34,7 @@ DEFAULTS: dict[str, Any] = {
     "session_keep_audio": True,
     "session_system_audio": True,  # the other side of a call, via WASAPI loopback
     "session_source": "both",  # both | desktop | mic: what a new session records by default
-    "session_live_preview": False,  # provisional text while dictating with the key held (uses more compute)
+    "dictation_live_text": True,  # grey italic text at the text cursor while dictating (uses more compute)
     "session_live_text": True,  # notes sessions: text appears while someone is still speaking; chosen per session at the start
     "remove_fillers": True,
     "voice_commands": True,

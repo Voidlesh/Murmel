@@ -25,6 +25,20 @@ def _write_default_loopback(target: str) -> None:
 def main() -> None:
     if len(sys.argv) >= 3 and sys.argv[1] == "--default-loopback":
         _write_default_loopback(sys.argv[2])
+    if len(sys.argv) >= 5 and sys.argv[1] == "--stt-worker":
+        from .sttproc import serve
+
+        serve(int(sys.argv[2]), sys.argv[3], sys.argv[4])
+        sys.exit(0)
+    if len(sys.argv) >= 4 and sys.argv[1] == "--convert-audio":
+        from .sttproc import convert
+
+        try:
+            convert(sys.argv[2], sys.argv[3])
+        except Exception:  # noqa: BLE001 - the engine only needs the exit code
+            logging.getLogger(__name__).exception("Umwandlung fehlgeschlagen")
+            sys.exit(1)
+        sys.exit(0)
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     handlers: list[logging.Handler] = [
