@@ -92,8 +92,17 @@ function navigate(page) {
   document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === `page-${page}`));
   document.getElementById('panel').scrollTop = 0;
   closeAccountMenu();
-  if (state.account) PAGES[page].show?.(document.getElementById(`page-${page}`), ctx);
+  const shown = state.account && PAGES[page].show?.(document.getElementById(`page-${page}`), ctx);
+  if (page === 'notes') Promise.resolve(shown).then(replaySessionWarnings);
   if (page === 'style') { writePref(accountPref('murmel.style-visited'), '1'); renderOnboarding(); }
+}
+
+// warnings of the running session raised before this window existed were collected by the island
+async function replaySessionWarnings() {
+  const raised = await window.murmel.getSessionWarnings();
+  Object.entries(raised?.warnings ?? {}).forEach(([kind, text]) => {
+    notes.onSessionEvent({ type: 'session_warning', session_id: raised.id, kind, text });
+  });
 }
 
 // ---- engine status ---------------------------------------------------------
@@ -212,24 +221,6 @@ function wireChrome() {
   if (readPref(SIDEBAR_KEY, '0') === '1') document.body.classList.add('sidebar-collapsed');
 }
 
-// ---- keep Windows awake while a session records ----------------------------------
-// Only the running session decides; status updates of other sessions (rename, re-run) must not release it.
-let recordingId = null;
-function trackRecording(session) {
-  if (session.status === 'recording') recordingId = session.id;
-  else if (session.id === recordingId) recordingId = null;
-  window.murmel.setSessionPower?.(recordingId !== null);
-}
-
-async function syncRecordingAfterReconnect() {
-  if (!state.account) { recordingId = null; window.murmel.setSessionPower?.(false); return; }
-  try {
-    const sessions = await call('session_list', { limit: 5 });
-    recordingId = sessions.find((s) => s.status === 'recording')?.id ?? null;
-    window.murmel.setSessionPower?.(recordingId !== null);
-  } catch { /* the next status message corrects it */ }
-}
-
 function boot() {
   wireChrome();
   on('state', (msg) => {
@@ -242,7 +233,6 @@ function boot() {
     renderOnboarding();
   });
   on('session_status', (msg) => {
-    trackRecording(msg.session);
     Object.values(PAGES).forEach((p) => p.onSessionStatus?.(msg.session, ctx));
   });
   ['session_levels', 'session_warning', 'session_finishing', 'session_progress'].forEach((type) => {
@@ -259,7 +249,6 @@ function boot() {
     if (!up) { state.engine = { state: 'loading', detail: 'Engine nicht verbunden' }; renderStatus(); return; }
     state.settings = null;
     try { await checkAuth(); } catch (err) { toast(err.message, true); }
-    syncRecordingAfterReconnect();
   });
 }
 
