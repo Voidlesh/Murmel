@@ -1,5 +1,6 @@
 """Parakeet as a second speech engine: chosen by name, downloaded once and checked, with a way out when it does not run."""
 import ctypes
+import errno
 import hashlib
 import io
 import os
@@ -8,6 +9,7 @@ import sys
 import threading
 import types
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -112,6 +114,36 @@ def test_the_library_is_unpacked_with_its_license_and_without_the_archive(server
     assert sorted(f.name for f in dll.parent.iterdir()) == ["LICENSE", "parakeet.dll"]
     assert sorted(f.name for f in (data_dir / "models").iterdir()) == ["download.lock", dll.parent.name]
     assert parakeet.library_path() == dll and len(server.ranges) == 1
+
+
+def test_a_library_folder_that_lost_its_dll_is_replaced(server, monkeypatch, data_dir):
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as archive:
+        archive.writestr("lib/parakeet.dll", "dll")
+        archive.writestr("lib/LICENSE", "license")
+    server.content = packed.getvalue()
+    monkeypatch.setattr(parakeet, "LIBRARY", server.item())
+    parakeet.library_path().unlink()  # what a virus scanner does
+    assert parakeet.library_path().read_bytes() == b"dll"
+
+
+def test_two_model_processes_at_once_download_only_once(server, monkeypatch):
+    monkeypatch.setattr(parakeet, "MODEL", server.item())
+    monkeypatch.setattr(parakeet, "LOCK_POLL_S", 0.01)
+    with ThreadPoolExecutor(2) as pool:
+        paths = list(pool.map(lambda _n: parakeet.model_path(), range(2)))
+    assert paths[0] == paths[1] and paths[0].read_bytes() == server.content
+    assert server.ranges == [None]
+
+
+def test_a_full_disk_is_not_reported_as_a_lost_connection(server, monkeypatch):
+    def full(*_args):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(parakeet, "MODEL", server.item())
+    monkeypatch.setattr(parakeet, "_receive", full)
+    with pytest.raises(RuntimeError, match="zu wenig Speicherplatz"):
+        parakeet.model_path()
 
 
 # --- transcribing -------------------------------------------------------------------------
@@ -232,6 +264,13 @@ def test_without_a_usable_card_it_runs_on_the_cpu_and_says_so(use_library, libra
     with pytest.raises(RuntimeError, match="Parakeet kann die Grafikkarte nicht nutzen"):
         parakeet.Transcriber(NAME, "cuda")
     assert parakeet.Transcriber(NAME, "cpu").note == ""  # that is what was asked for
+
+
+def test_what_the_library_printed_for_the_graphics_card_stays_in_the_log(use_library, caplog):
+    use_library(FakeLibrary(broken=True))
+    with caplog.at_level("INFO"):
+        parakeet.Transcriber(NAME, "auto")
+    assert "using device: Vulkan0" in caplog.text and "Gerät verloren" in caplog.text
 
 
 def test_a_library_that_does_not_start_stops_before_the_model_download(monkeypatch, tmp_path):

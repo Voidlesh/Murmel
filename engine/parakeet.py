@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import hashlib
 import http.client
 import logging
@@ -90,6 +91,8 @@ def library_path() -> Path:
                 name = Path(member.filename).name
                 if name in LIBRARY_FILES:
                     (unpacked / name).write_bytes(content.read(member))
+        if folder.exists():  # without its DLL, e.g. removed by a virus scanner; it would block the rename
+            shutil.rmtree(folder)
         unpacked.rename(folder)  # only a complete folder ever gets the final name
         archive.unlink()
     return dll
@@ -111,7 +114,7 @@ def _download_lock() -> Iterator[None]:
     import msvcrt
 
     _models_dir().mkdir(parents=True, exist_ok=True)
-    with open(_models_dir() / "download.lock", "wb") as file:
+    with open(_models_dir() / "download.lock", "ab") as file:
         while True:
             try:
                 msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
@@ -132,6 +135,8 @@ def _fetch(item: Download, target: Path) -> Path:
     try:
         _receive(item, partial)
     except (OSError, http.client.HTTPException) as exc:
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            raise RuntimeError(f"{item.label} braucht {item.size / 1e9:.1f} GB, dafür ist zu wenig Speicherplatz frei.") from exc
         raise RuntimeError(f"{item.label} konnte nicht heruntergeladen werden. Internetverbindung prüfen. ({exc})") from exc
     if partial.stat().st_size < item.size:
         raise RuntimeError(f"{item.label} wurde nicht vollständig heruntergeladen. Der nächste Versuch setzt den Download fort.")
@@ -242,9 +247,11 @@ class Transcriber:
         log_file = config.DATA_DIR / "parakeet.log"
         with _library_log(log_file):
             self._ctx = self._lib.parakeet_capi_load(str(self._model).encode("utf-8"))
+        printed = log_file.read_text("utf-8", "replace").strip()
+        log.info("Ausgabe von parakeet.cpp beim Laden:\n%s", printed)  # the only place where it names its reasons
         if not self._ctx:
             raise RuntimeError(f"Das Parakeet-Modell konnte nicht geladen werden: {_text(self._lib.parakeet_capi_load_error())}")
-        self.device = "vulkan" if GPU_LOG_MARK in log_file.read_text("utf-8", "replace") else "cpu"
+        self.device = "vulkan" if GPU_LOG_MARK in printed else "cpu"
         try:
             self._run(np.zeros(SAMPLE_RATE, dtype=np.float32))
         except RuntimeError:
