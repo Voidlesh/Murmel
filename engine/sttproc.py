@@ -29,6 +29,8 @@ CONNECT_TIMEOUT_S = 60.0  # process start and imports; a cold disk after boot ca
 LOAD_TIMEOUT_S = 900.0  # the first start downloads the model (about 1.6 GB)
 STOP_TIMEOUT_S = 5.0
 POLL_S = 0.25
+# a failed load is not repeated by itself, and choosing the same model again changes nothing
+RETRY_HINT = "Für einen neuen Versuch Murmel neu starten oder kurz ein anderes Sprachmodell wählen und dann wieder dieses."
 MAX_CONTEXT_CHARS = 200  # text before a dictation piece, so Whisper continues the sentence instead of starting anew
 
 
@@ -93,6 +95,7 @@ class SttService:
         self.wanted = (model_name, device)
         self.model_name = model_name  # what actually runs; after a CPU fallback the small model
         self.device = device if device != "auto" else ""
+        self.note = ""  # why the model runs differently than wanted, in words for the user
         self.last_used = time.monotonic()
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
@@ -156,7 +159,7 @@ class SttService:
         if kind != "ready":
             self._close()
             raise RuntimeError(str(payload[0]) if payload else "Sprachmodell konnte nicht geladen werden")
-        self.model_name, self.device = payload[0], payload[1]
+        self.model_name, self.device, self.note = payload
         self.last_used = time.monotonic()
         log.info("Sprachmodell geladen: %s auf %s in %.1f s", self.model_name, self.device, time.monotonic() - started)
 
@@ -182,7 +185,7 @@ class SttService:
                 raise RuntimeError("Der Prozess für das Sprachmodell ist abgestürzt")
             if deadline is not None and time.monotonic() > deadline:
                 self._close()
-                raise RuntimeError("Das Sprachmodell lädt zu lange")
+                raise RuntimeError(f"Das Sprachmodell lädt zu lange. {RETRY_HINT}")
         return self._conn.recv()
 
     def _close(self) -> bool:
@@ -226,20 +229,39 @@ def _setup_child_logging(name: str) -> None:
     logging.getLogger("faster_whisper").setLevel(logging.WARNING)
 
 
+def _load_transcriber(model_name: str, device: str) -> tuple[Any, str]:
+    """The model and a note for the user. Each engine is imported only when it is used."""
+    from . import parakeet
+
+    if model_name != parakeet.MODEL_NAME:
+        from .stt import Transcriber
+
+        return Transcriber(model_name, device), ""
+    try:
+        transcriber = parakeet.Transcriber(model_name, device)
+        return transcriber, transcriber.note
+    except parakeet.LibraryError as exc:
+        if device != "auto":
+            raise
+        log.exception("Parakeet nicht nutzbar, falle auf Whisper zurück")
+        from .stt import CPU_FALLBACK_MODEL, Transcriber
+
+        note = f"Achtung: {exc} Murmel nutzt so lange das kleine CPU-Modell, Transkripte werden ungenauer."
+        return Transcriber(CPU_FALLBACK_MODEL, "cpu"), note
+
+
 def serve(port: int, model_name: str, device: str) -> None:
     """Child process: load the model, then answer requests until the engine says stop or goes away."""
     _setup_child_logging("stt.log")
     conn = Client(("127.0.0.1", port), authkey=bytes.fromhex(os.environ.pop(KEY_ENV, "")))
     try:
-        from .stt import Transcriber
-
-        transcriber = Transcriber(model_name, device)
+        transcriber, note = _load_transcriber(model_name, device)
     except Exception as exc:  # noqa: BLE001 - the engine shows the message
         log.exception("Sprachmodell konnte nicht geladen werden")
         with contextlib.suppress(Exception):
             conn.send(("error", str(exc)))
         return
-    conn.send(("ready", transcriber.model_name, transcriber.device))
+    conn.send(("ready", transcriber.model_name, transcriber.device, note))
     while True:
         try:
             message = conn.recv()
