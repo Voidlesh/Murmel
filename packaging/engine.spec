@@ -1,5 +1,6 @@
 # PyInstaller spec for the Murmel engine. Build with packaging/build-engine.ps1.
 # Output: build/engine-dist/murmel-engine/ (one folder, copied into the installer as resources/engine).
+import os
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs
@@ -29,8 +30,10 @@ for package in COLLECTED_PACKAGES:
     hiddenimports += pkg_hidden
 for package in CUDA_PACKAGES:
     binaries += collect_dynamic_libs(package)
+# parakeet.dll is downloaded later, so PyInstaller cannot see that it needs the OpenMP runtime of Visual C++
+binaries.append((str(Path(os.environ["SystemRoot"]) / "System32" / "vcomp140.dll"), "."))
 # the model runs in a child process of the same exe; engine.server itself no longer imports these
-hiddenimports += ["engine.stt", "engine.sttproc"]
+hiddenimports += ["engine.stt", "engine.parakeet", "engine.sttproc"]
 
 a = Analysis(
     [str(ROOT / "packaging" / "engine_entry.py")],

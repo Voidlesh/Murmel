@@ -1,7 +1,12 @@
 """Entry point: python -m engine"""
+import os
+
+# numpy's math library reserves about 30 MB per CPU thread when it is imported. The engine never needs those threads,
+# and the model process, which inherits this, is faster without them. Must run before anything imports numpy.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import asyncio
 import logging
-import os
 import sys
 from logging.handlers import RotatingFileHandler
 

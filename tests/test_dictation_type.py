@@ -344,7 +344,7 @@ class GrowingTranscriber(FakeTranscriber):
 
     WORDS = ["Heute", "gehen", "wir", "zusammen", "ins", "Kino"]
 
-    def transcribe(self, audio, language, beam_size, vocabulary, strict=False, context=""):
+    def transcribe(self, audio, language, beam_size, vocabulary, strict=False, context="", draft=False):
         self.calls.append({"seconds": audio.size / SAMPLE_RATE, "beam": beam_size, "context": context})
         if beam_size != 1:
             return SttResult(" ".join(self.WORDS) + ".", "de", 1)

@@ -20,6 +20,7 @@ from .accounts import AccountStore, AuthError
 from .hotkey import HotkeyController, validate_hotkey
 from .sessions import Segment, Segmenter
 from .store import Store
+from .parakeet import MODEL_NAME as PARAKEET
 from .sttproc import SttService, convert_in_child
 
 log = logging.getLogger(__name__)
@@ -150,7 +151,7 @@ def _convert_to_wav(source: Path, target: Path) -> float:
     convert_in_child(source, target)
     return _wav_seconds(target)
 SESSION_TICK_S = 1.0  # how often the live audio is taken from the recorder
-PREVIEW_INTERVAL_S = 0.5  # pause between live previews, one pass on the GPU takes about 0.7 s with the large model
+PREVIEW_INTERVAL_S = 0.5  # pause between live previews, one draft pass on the GPU takes about 0.3 s with the large model
 PREVIEW_WINDOW_S = 10.0  # a preview only transcribes the newest seconds, so it stays cheap
 PREVIEW_MIN_S = 1.0  # shorter speech is too little to show
 PREVIEW_MAX_LAG_S = 3.0  # while finished segments wait this long for the model, previews pause: the final text has priority
@@ -158,9 +159,12 @@ DICTATION_TICK_S = 0.25  # how often the audio of a held key is cut and handed t
 DICTATION_SEGMENT_MIN_S = 3.0  # dictation pieces are shorter than lecture segments, so text appears while speaking
 DICTATION_SEGMENT_MAX_S = 12.0  # without a pause the piece is cut at the quietest moment before this
 DICTATION_PAUSE_S = 0.5  # a pause this long ends a dictation piece
-DICTATION_PREVIEW_WINDOW_S = 12.0  # the provisional text covers the whole part that is not cut yet
 LIVE_TYPE_TICK_S = 0.05  # typing into the field: the next pass starts right after the last one (one takes ~0.7 s)
 LIVE_TYPE_MIN_S = 0.5  # typing into the field: speech this long is enough for a first pass
+# Parakeet takes no context, so it ends the sentence at every cut and sometimes mishears the words beside it. It is fast
+# enough to cut only long dictations (shortest, longest piece); on the CPU less so, there the wait after release counts.
+PARAKEET_GPU_PIECES_S = (20.0, 30.0)
+PARAKEET_CPU_PIECES_S = (10.0, 15.0)
 MIN_PIECE_S = 0.1  # shorter rests of a dictation are not worth a model pass
 IDLE_CHECK_S = 15.0  # how often the idle model is checked for unloading
 LEVEL_INTERVAL_S = 0.1  # mean of the scaled block levels per window
@@ -175,6 +179,7 @@ class _Dictation:
     segmenter: Segmenter
     live: bool  # show the text grey at the text cursor (overlay window)
     typer: livetype.LiveTyper | None = None  # type the finished pieces straight into the focused field instead
+    preview_window_s: float = DICTATION_SEGMENT_MAX_S  # the provisional text covers the whole part that is not cut yet
     chunks: list[np.ndarray] = field(default_factory=list)  # the whole recording, for the WAV file
     pending: list[Segment] = field(default_factory=list)  # cut, not transcribed yet
     texts: list[str] = field(default_factory=list)  # transcribed pieces in order
@@ -204,9 +209,11 @@ class _Dictation:
         return " ".join(t for t in [*self.texts, self.typed_tail] if t)
 
 
-def _new_dictation(live: bool) -> _Dictation:
-    segmenter = Segmenter(min_s=DICTATION_SEGMENT_MIN_S, max_s=DICTATION_SEGMENT_MAX_S, pause_s=DICTATION_PAUSE_S)
-    return _Dictation(segmenter, live)
+def _new_dictation(live: bool, model: str = "", device: str = "") -> _Dictation:
+    min_s, max_s = DICTATION_SEGMENT_MIN_S, DICTATION_SEGMENT_MAX_S
+    if model == PARAKEET:
+        min_s, max_s = PARAKEET_CPU_PIECES_S if device == "cpu" else PARAKEET_GPU_PIECES_S
+    return _Dictation(Segmenter(min_s=min_s, max_s=max_s, pause_s=DICTATION_PAUSE_S), live, preview_window_s=max_s)
 
 
 class Engine:
@@ -221,6 +228,7 @@ class Engine:
         self.state_detail = "Sprachmodell wird geladen …"
         self.hands_free = False
         self.transcriber = None
+        self._told_note = ""  # the note about the model that the user has already seen
         self.loop: asyncio.AbstractEventLoop | None = None
         self._levels: list[list[float]] = []
         self._band_scalers = self._new_band_scalers()
@@ -317,18 +325,26 @@ class Engine:
             await asyncio.to_thread(service.load)
         except Exception as exc:  # noqa: BLE001
             log.exception("Modell konnte nicht geladen werden")
-            await self._set_state("error", f"Modell-Fehler: {exc}")
+            if self._is_wanted(service):
+                await self._set_state("error", f"Modell-Fehler: {exc}")
+            return
+        if not self._is_wanted(service):  # another model was chosen meanwhile; its own load reports the state
+            await asyncio.to_thread(service.unload)
             return
         old, self.transcriber = self.transcriber, service
         if old is not None and hasattr(old, "unload"):
             await asyncio.to_thread(old.unload)
         await self._set_state("idle", f"{self.transcriber.model_name} · {self.transcriber.device.upper()}")
-        if self._stt_info()["fallback"]:
+        self._told_note = service.note
+        if service.note or self._stt_info()["fallback"]:
             await self.broadcast({
                 "type": "notice", "warning": True,
-                "text": "Achtung: Die Grafikkarte ist nicht nutzbar. Murmel nutzt das kleine CPU-Modell, "
+                "text": service.note or "Achtung: Die Grafikkarte ist nicht nutzbar. Murmel nutzt das kleine CPU-Modell, "
                         "Transkripte werden ungenauer. NVIDIA-Treiber prüfen.",
             })
+
+    def _is_wanted(self, service: SttService) -> bool:
+        return service.wanted == (self.settings["model"], self.settings["device"])
 
     def _model_ready(self) -> bool:
         """True when a transcription can start right away, without loading the model first."""
@@ -345,12 +361,16 @@ class Engine:
             return
         self._prefetch = asyncio.create_task(self._prefetch_run(t))
 
-    @staticmethod
-    async def _prefetch_run(t) -> None:
+    async def _prefetch_run(self, t) -> None:
         try:
             await asyncio.to_thread(t.load)
         except Exception:  # noqa: BLE001 - the transcription that needs it reports the error
             log.exception("Sprachmodell konnte nicht geladen werden")
+            return
+        note = getattr(t, "note", "")  # the graphics card can fail only now, long after the first start
+        if note and note != self._told_note:
+            await self.broadcast({"type": "notice", "warning": True, "text": note})
+        self._told_note = note
 
     async def _idle_unload_loop(self) -> None:
         """Ends the model process after the chosen idle time, so Murmel uses little memory while not dictating."""
@@ -412,7 +432,8 @@ class Engine:
         # so combinations get the grey preview instead.
         single_key = len(validate_hotkey(self.settings["hotkey"])) == 1
         typing = live and single_key and self.settings.get("dictation_live_mode", "type") == "type"
-        dictation = _new_dictation(live and not typing)
+        t = self.transcriber
+        dictation = _new_dictation(live and not typing, t.model_name, t.device)
         if typing:
             dictation.typer = livetype.LiveTyper(output.foreground_window())
         dictation.task = asyncio.create_task(self._dictation_loop(dictation))
@@ -479,10 +500,10 @@ class Engine:
         all of it grey."""
         d.last_preview = time.monotonic()
         min_s = LIVE_TYPE_MIN_S if d.typer else PREVIEW_MIN_S
-        _start, tail = d.segmenter.pending(int(DICTATION_PREVIEW_WINDOW_S * audio.SAMPLE_RATE))
+        _start, tail = d.segmenter.pending(int(d.preview_window_s * audio.SAMPLE_RATE))
         if tail.size < int(min_s * audio.SAMPLE_RATE) or audio.is_silent(tail):
             return
-        text = await asyncio.to_thread(self._transcribe_piece, d, tail, 1)
+        text = await asyncio.to_thread(self._transcribe_piece, d, tail, 1, True)
         if d.stopping:
             return
         if d.typer:
@@ -495,7 +516,7 @@ class Engine:
         d.tail = text
         await self._dictation_show(d)
 
-    def _transcribe_piece(self, d: _Dictation, samples: np.ndarray, beam_size: int) -> str:
+    def _transcribe_piece(self, d: _Dictation, samples: np.ndarray, beam_size: int, draft: bool = False) -> str:
         """One part of a dictation, with the text before it as context so the sentence continues across the cut."""
         if samples.size < int(MIN_PIECE_S * audio.SAMPLE_RATE) or audio.is_silent(samples):
             return ""
@@ -503,6 +524,7 @@ class Engine:
         # The cut is not the end of a thought: with "..." at the end of the context Whisper starts a new sentence.
         context = textproc.strip_trailing_ellipsis(d.text)
         extra = {"context": context} if context else {}
+        extra |= {"draft": True} if draft else {}
         result = self.transcriber.transcribe(samples, self.settings["language"], beam_size, vocabulary, **extra)
         d.language = result.language or d.language
         return result.text.strip()
@@ -938,7 +960,7 @@ class Engine:
         start_s, tail = stream.segmenter.pending(int(PREVIEW_WINDOW_S * audio.SAMPLE_RATE))
         text = ""
         if tail.size >= int(PREVIEW_MIN_S * audio.SAMPLE_RATE) and not audio.is_silent(tail):
-            text = await asyncio.to_thread(self._transcribe_session_segment, live, tail)
+            text = await asyncio.to_thread(self._transcribe_session_segment, live, tail, True)
         await self.broadcast({
             "type": "session_preview", "session_id": live.id, "speaker": stream.speaker,
             "start_s": start_s, "text": text,
@@ -953,11 +975,15 @@ class Engine:
         row = self._require_store().add_session_segment(live.id, segment.start_s, segment.end_s, text, speaker=speaker)
         await self.broadcast({"type": "session_segment", "session_id": live.id, "segment": row})
 
-    def _transcribe_session_segment(self, live: "_LiveSession | _JobContext", samples: np.ndarray) -> str:
+    def _transcribe_session_segment(
+        self, live: "_LiveSession | _JobContext", samples: np.ndarray, draft: bool = False,
+    ) -> str:
         s = self.settings
         store = self._require_store()
         vocabulary = [*live.terms, *store.vocabulary()]
-        result = self.transcriber.transcribe(samples, live.language, s["beam_size"], vocabulary, strict=True)
+        extra = {"draft": True} if draft else {}
+        beam_size = 1 if draft else s["beam_size"]
+        result = self.transcriber.transcribe(samples, live.language, beam_size, vocabulary, strict=True, **extra)
         text = textproc.strip_hallucinations(result.text)
         text = textproc.remove_fillers(text) if s["remove_fillers"] else text
         return textproc.apply_corrections(text, store.corrections()).strip()
@@ -1058,7 +1084,8 @@ class Engine:
         t = self.transcriber
         if not t:
             return {"model": "", "device": "", "fallback": False}
-        fallback = t.device == "cpu" and self.settings.get("device") in ("auto", "cuda")
+        # Parakeet is as accurate on the CPU, only slower; every warning about a fallback is about worse text
+        fallback = t.device == "cpu" and t.model_name != PARAKEET and self.settings.get("device") in ("auto", "cuda")
         return {"model": t.model_name, "device": t.device, "fallback": fallback}
 
     async def api_stt_info(self) -> dict[str, Any]:
@@ -1193,6 +1220,7 @@ class Engine:
 
     def _start_job(self, session: dict[str, Any], tracks: list[tuple[str, Path]]) -> None:
         previous = session["status"] if session["status"] not in ("processing", "recording") else "done"
+        self._prefetch_model()
         self._jobs[session["id"]] = asyncio.create_task(self._run_job(session, tracks, previous))
 
     async def _run_job(self, session: dict[str, Any], tracks: list[tuple[str, Path]], previous: str) -> None:

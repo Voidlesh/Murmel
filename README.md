@@ -116,7 +116,7 @@ Alle Einstellungen findest du im Dashboard unter **Einstellungen**. Sie werden p
 |---|---|---|
 | `hotkey` | `caps lock` | Diktier-Taste |
 | `language` | `de` | Sprache der Spracherkennung |
-| `model` | `large-v3-turbo` | Whisper-Modell (`tiny` bis `large-v3`) |
+| `model` | `large-v3-turbo` | Sprachmodell: Whisper (`tiny` bis `large-v3`) oder Parakeet v3 |
 | `device` | `auto` | `auto`, `cuda` oder `cpu` |
 | `model_idle_unload_min` | `5` | Sprachmodell nach so vielen Minuten ohne Diktat entladen, `0` = nie |
 | `dictation_live_text` | `true` | Text schon beim Sprechen zeigen |
