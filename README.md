@@ -33,7 +33,7 @@ Murmel ist ein Klon von Wispr Flow mit demselben Workflow, aber ohne Abo und ohn
 ## Funktionen
 
 - **Diktieren per Taste:** Diktier-Taste (Standard: *Caps Lock*) halten, sprechen, loslassen.
-- **Text beim Sprechen:** Was du sagst, erscheint schon während des Sprechens grau und kursiv an der Schreibmarke.
+- **Text beim Sprechen:** Die Wörter werden schon während des Sprechens direkt ins Feld geschrieben, meist wenige auf einmal. Das jeweils letzte gehörte Wort wartet auf den nächsten Durchgang, weil es oft erst halb gesprochen ist. Während des Sprechens ändert Murmel nur das Ende, etwa das letzte Wort. Ist ein Satzteil fertig, wird er noch einmal genauer erkannt; seine Abweichungen ersetzt Murmel in einem Schritt (markieren und überschreiben), statt sie Buchstabe für Buchstabe zu löschen. Beim Loslassen bessert Murmel nach, was beim Sprechen noch warten musste (mit KI-Feinschliff unter Umständen den ganzen Text). Murmel löscht nur eigenen Text, den es vorher im Feld nachgelesen hat. Ohne auslesbares Textfeld, bei einer Tastenkombination als Diktier-Taste oder auf Wunsch erscheint der Text stattdessen grau und kursiv als Vorschau an der Schreibmarke.
 - **Freihand-Modus:** Taste kurz antippen für dauerhafte Aufnahme, erneut tippen beendet sie.
 - **Automatische Bereinigung:** Füllwörter wie „äh“ werden entfernt.
 - **Sprachbefehle:** „neue Zeile“ und „neuer Absatz“ werden als Formatierung umgesetzt.
@@ -119,7 +119,8 @@ Alle Einstellungen findest du im Dashboard unter **Einstellungen**. Sie werden p
 | `model` | `large-v3-turbo` | Whisper-Modell (`tiny` bis `large-v3`) |
 | `device` | `auto` | `auto`, `cuda` oder `cpu` |
 | `model_idle_unload_min` | `5` | Sprachmodell nach so vielen Minuten ohne Diktat entladen, `0` = nie |
-| `dictation_live_text` | `true` | Text beim Sprechen grau und kursiv an der Schreibmarke zeigen |
+| `dictation_live_text` | `true` | Text schon beim Sprechen zeigen |
+| `dictation_live_mode` | `type` | `type`: laufend direkt ins Feld schreiben (nur mit einer einzelnen Diktier-Taste und auslesbarem Textfeld, sonst Vorschau), `overlay`: grau und kursiv als Vorschau an der Schreibmarke |
 | `remove_fillers` | `true` | Füllwörter entfernen |
 | `duck_audio` | `true` | Systemlautstärke beim Diktieren absenken |
 | `llm.enabled` | `false` | KI-Feinschliff über LM Studio |

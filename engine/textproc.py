@@ -54,6 +54,25 @@ class Snippet:
     expansion: str
 
 
+_ELLIPSIS = r"(?:\.{3}|…)"
+_CUT_PAIR_RE = re.compile(r"\s*" + _ELLIPSIS + r"\s*" + _ELLIPSIS + r"\s*")
+_TRAILING_OFF_RE = re.compile(r"\s*" + _ELLIPSIS + r"\s+(?=[a-zäöüß])")
+_HESITATION_RE = re.compile(r"(^|[.!?]\s+)(?:um|uh|äh|ähm|öhm|hm)\s*" + _ELLIPSIS + r"\s*", re.IGNORECASE)
+
+
+def remove_hesitations(text: str) -> str:
+    """Whisper writes a hesitation or a dictation cut as "...": "ich das... ...den Fehler" becomes "ich das den Fehler",
+    "erstmal... mäßig" becomes "erstmal mäßig" and a lone "Um..." goes. "..." before a new sentence stays."""
+    cleaned = _CUT_PAIR_RE.sub(" ", text)
+    cleaned = _HESITATION_RE.sub(r"\1", cleaned)
+    cleaned = _TRAILING_OFF_RE.sub(" ", cleaned)
+    return _capitalize_first(cleaned.strip()) if text[:1].isupper() else cleaned.strip()
+
+
+def strip_trailing_ellipsis(text: str) -> str:
+    return re.sub(r"\s*" + _ELLIPSIS + r"\s*$", "", text)
+
+
 def remove_fillers(text: str) -> str:
     cleaned = _FILLER_RE.sub(" ", text)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)

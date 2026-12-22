@@ -15,7 +15,7 @@ import numpy as np
 import websockets
 from websockets.asyncio.server import ServerConnection
 
-from . import audio, config, ducking, export, insights, llm, output, pipeline, style, textproc
+from . import audio, config, ducking, export, insights, livetype, llm, output, pipeline, style, textproc
 from .accounts import AccountStore, AuthError
 from .hotkey import HotkeyController, validate_hotkey
 from .sessions import Segment, Segmenter
@@ -31,6 +31,7 @@ SESSION_KEEP_AUDIO = 50  # session recordings kept on disk, counted separately f
 
 
 SESSION_SOURCES = ("both", "desktop", "mic")
+LIVE_MODES = ("type", "overlay")  # live dictation text: typed into the field, or grey at the cursor
 DEVICE_CHECK_S = 8.0  # how often the default playback device is compared with the recorded one
 DESKTOP_SILENT_WARN_S = 20.0  # desktop audio this long without sound gets a visible warning
 SILENT_DB = -55.0  # quieter than this counts as no sound for the warning
@@ -158,6 +159,8 @@ DICTATION_SEGMENT_MIN_S = 3.0  # dictation pieces are shorter than lecture segme
 DICTATION_SEGMENT_MAX_S = 12.0  # without a pause the piece is cut at the quietest moment before this
 DICTATION_PAUSE_S = 0.5  # a pause this long ends a dictation piece
 DICTATION_PREVIEW_WINDOW_S = 12.0  # the provisional text covers the whole part that is not cut yet
+LIVE_TYPE_TICK_S = 0.05  # typing into the field: the next pass starts right after the last one (one takes ~0.7 s)
+LIVE_TYPE_MIN_S = 0.5  # typing into the field: speech this long is enough for a first pass
 MIN_PIECE_S = 0.1  # shorter rests of a dictation are not worth a model pass
 IDLE_CHECK_S = 15.0  # how often the idle model is checked for unloading
 LEVEL_INTERVAL_S = 0.1  # mean of the scaled block levels per window
@@ -170,11 +173,13 @@ class _Dictation:
     the user still speaks, so releasing the key only waits for the last piece."""
 
     segmenter: Segmenter
-    live: bool  # show the text at the text cursor
+    live: bool  # show the text grey at the text cursor (overlay window)
+    typer: livetype.LiveTyper | None = None  # type the finished pieces straight into the focused field instead
     chunks: list[np.ndarray] = field(default_factory=list)  # the whole recording, for the WAV file
     pending: list[Segment] = field(default_factory=list)  # cut, not transcribed yet
     texts: list[str] = field(default_factory=list)  # transcribed pieces in order
     tail: str = ""  # provisional text of the part that is not cut yet
+    typed_tail: str = ""  # words of the provisional text that were typed into the field (only grows until the cut)
     language: str = ""
     anchor: list[int] | None = None  # text cursor [x, y, w, h] in screen pixels
     anchor_tries: int = 0
@@ -192,6 +197,11 @@ class _Dictation:
     @property
     def text(self) -> str:
         return " ".join(t for t in self.texts if t)
+
+    @property
+    def typing_text(self) -> str:
+        """What the field shows while speaking: the finished pieces and the steady words of the newest part."""
+        return " ".join(t for t in [*self.texts, self.typed_tail] if t)
 
 
 def _new_dictation(live: bool) -> _Dictation:
@@ -397,7 +407,14 @@ class Engine:
         self.hands_free = False
         self._prefetch_model()
         await self._set_state("recording")
-        dictation = _new_dictation(bool(self.settings.get("dictation_live_text", True)))
+        live = bool(self.settings.get("dictation_live_text", True))
+        # A key combination stays held while speaking: Ctrl+V with Win still down would be another shortcut,
+        # so combinations get the grey preview instead.
+        single_key = len(validate_hotkey(self.settings["hotkey"])) == 1
+        typing = live and single_key and self.settings.get("dictation_live_mode", "type") == "type"
+        dictation = _new_dictation(live and not typing)
+        if typing:
+            dictation.typer = livetype.LiveTyper(output.foreground_window())
         dictation.task = asyncio.create_task(self._dictation_loop(dictation))
         self._dictation = dictation
 
@@ -407,7 +424,7 @@ class Engine:
         if d.live:
             d.anchor = await asyncio.to_thread(output.caret_rect)
         while not d.stopping:
-            await asyncio.sleep(DICTATION_TICK_S)
+            await asyncio.sleep(LIVE_TYPE_TICK_S if d.typer else DICTATION_TICK_S)
             if d.stopping:
                 break
             d.feed(self.recorder.drain())
@@ -416,7 +433,7 @@ class Engine:
             try:
                 if d.pending:
                     await self._dictation_commit(d)
-                elif d.live and self._model_ready() and time.monotonic() - d.last_preview >= PREVIEW_INTERVAL_S:
+                elif (d.live or d.typer) and self._model_ready() and self._preview_due(d):
                     await self._dictation_preview(d)
             except Exception:  # noqa: BLE001 - the release transcribes what is left and reports errors
                 log.exception("Zwischentranskription fehlgeschlagen, der Rest folgt beim Loslassen")
@@ -428,15 +445,52 @@ class Engine:
         if text:
             d.texts.append(text)
         d.tail = ""  # the provisional text covered this piece; the next preview shows what follows
-        await self._dictation_show(d)
+        d.typed_tail = ""
+        if d.typer:
+            # A finished piece is the better transcript of its words: it may correct them now, while they are recent.
+            await asyncio.to_thread(self._type_live, d, livetype.PIECE_REWRITE_MAX)
+        if not d.typer:
+            await self._dictation_show(d)
+
+    def _type_live(self, d: _Dictation, rewrite_max: int = livetype.LIVE_REWRITE_MAX) -> None:
+        """Type the text so far into the focused field. Without a text field Murmel can read back, it falls back to
+        the grey overlay: blind keystrokes could do anything there, and a correction could not be checked."""
+        typer = d.typer
+        if d.stopping or typer is None or typer.broken:
+            return
+        if not typer.checked:
+            typer.checked = True
+            if not livetype.field_ready():
+                d.typer, d.live = None, True
+                return
+        if not d.typing_text and not typer.typed:
+            return
+        # Without any text left (the piece was only noise), provisional words already typed are taken back.
+        target = livetype.while_speaking(self._process_text(d.typing_text, polish=False).text) if d.typing_text else ""
+        # While speaking only the last word may change; bigger corrections wait for the release.
+        livetype.edit_field(typer, livetype.live_target(typer.typed, target, rewrite_max), self.settings["restore_clipboard"])
+
+    @staticmethod
+    def _preview_due(d: _Dictation) -> bool:
+        return d.typer is not None or time.monotonic() - d.last_preview >= PREVIEW_INTERVAL_S
 
     async def _dictation_preview(self, d: _Dictation) -> None:
+        """Transcribe the part that is not cut yet. Typing puts its steady words into the field, the overlay shows
+        all of it grey."""
         d.last_preview = time.monotonic()
+        min_s = LIVE_TYPE_MIN_S if d.typer else PREVIEW_MIN_S
         _start, tail = d.segmenter.pending(int(DICTATION_PREVIEW_WINDOW_S * audio.SAMPLE_RATE))
-        if tail.size < int(PREVIEW_MIN_S * audio.SAMPLE_RATE) or audio.is_silent(tail):
+        if tail.size < int(min_s * audio.SAMPLE_RATE) or audio.is_silent(tail):
             return
         text = await asyncio.to_thread(self._transcribe_piece, d, tail, 1)
         if d.stopping:
+            return
+        if d.typer:
+            # Whisper invents phrases on breath and noise ("Vielen Dank fürs Zuschauen"): they never go into a field.
+            grown = livetype.grow_tail(d.typed_tail, textproc.strip_hallucinations(text))
+            if grown != d.typed_tail:
+                d.typed_tail = grown
+                await asyncio.to_thread(self._type_live, d)
             return
         d.tail = text
         await self._dictation_show(d)
@@ -446,7 +500,8 @@ class Engine:
         if samples.size < int(MIN_PIECE_S * audio.SAMPLE_RATE) or audio.is_silent(samples):
             return ""
         vocabulary = self._require_store().vocabulary()
-        context = d.text
+        # The cut is not the end of a thought: with "..." at the end of the context Whisper starts a new sentence.
+        context = textproc.strip_trailing_ellipsis(d.text)
         extra = {"context": context} if context else {}
         result = self.transcriber.transcribe(samples, self.settings["language"], beam_size, vocabulary, **extra)
         d.language = result.language or d.language
@@ -472,6 +527,18 @@ class Engine:
             with contextlib.suppress(Exception):
                 await d.task
 
+    async def _release_typer_later(self, d: _Dictation, cancelled: bool) -> None:
+        """After the loop has typed its last piece: give the clipboard back. Typed text is never deleted here:
+        Esc may have moved the focus, and Backspace there could hit something else."""
+        await self._end_dictation_loop(d)
+        if not d.typer:
+            return
+        livetype.release(d.typer)
+        if cancelled and d.typer.typed:
+            await self.broadcast({
+                "type": "notice", "text": "Abgebrochen. Der schon geschriebene Text bleibt stehen, mit Strg+Z nimmst du ihn zurück.",
+            })
+
     async def _clear_live(self) -> None:
         await self.broadcast({"type": "dictation_live", "text": "", "tail": "", "anchor": None})
 
@@ -486,6 +553,9 @@ class Engine:
         if d:
             d.stopping = True  # the loop ends after its current step; Esc does not wait for it
             await self._clear_live()
+            if d.typer:
+                d.typer.aborted = True  # a Backspace still going out stops at the next key
+                asyncio.create_task(self._release_typer_later(d, cancelled=True))
         self.ducker.restore()
         self.hotkey.set_recording(False)
         await self._set_state("idle", "Abgebrochen")
@@ -504,6 +574,8 @@ class Engine:
         duration = samples.size / audio.SAMPLE_RATE
         if duration < MIN_DURATION_S or audio.is_silent(samples):
             await self._clear_live()  # the loop ends on its own, nothing waits for it
+            if d.typer:
+                asyncio.create_task(self._release_typer_later(d, cancelled=False))
             await self._set_state("idle", "Nichts gehört")
             return
         await self._set_state("processing", "" if self._model_ready() else "Sprachmodell wird geladen …")
@@ -523,20 +595,28 @@ class Engine:
             await self._clear_live()
             await self._set_state("error", f"Fehler: {exc}")
             return
+        finally:
+            if d.typer:
+                livetype.release(d.typer)
         await self._clear_live()
-        if item and d.error:
+        await self._announce_dictation(d, item)
+
+    async def _announce_dictation(self, d: _Dictation, item: dict[str, Any] | None) -> None:
+        if not item:
+            await self._set_state("idle", "Nichts erkannt")
+            return
+        if d.typer and d.typer.broken and d.typer.typed:  # something was typed live, the end could not follow
+            await self.broadcast({"type": "notice", "warning": True, "text": livetype.broken_notice(d.typer)})
+        if d.error:
             await self.broadcast({
                 "type": "notice", "warning": True,
                 "text": f"Ein Teil des Diktats fehlt ({d.error})."
                         + (" Das Audio ist im Verlauf gespeichert." if item.get("audio_path") else ""),
             })
-        if item:
-            await self.broadcast({"type": "transcript", "item": item})
-            if not item["pasted"]:
-                await self.broadcast({"type": "copy_panel", "text": item["text"]})
-            await self._set_state("idle", f"{item['words']} Wörter · {item['process_ms']} ms")
-        else:
-            await self._set_state("idle", "Nichts erkannt")
+        await self.broadcast({"type": "transcript", "item": item})
+        if not item["pasted"]:
+            await self.broadcast({"type": "copy_panel", "text": item["text"]})
+        await self._set_state("idle", f"{item['words']} Wörter · {item['process_ms']} ms")
 
     def _finish_dictation(
         self, d: _Dictation, samples, duration: float, released: float, before_paste: Callable[[], None] | None = None,
@@ -561,6 +641,7 @@ class Engine:
             d.error = str(failure)
         return self._deliver(
             d.text, d.language or self.settings["language"], samples, duration, released, before_paste=before_paste,
+            typer=d.typer if d.typer and d.typer.typed else None,  # nothing typed yet: the normal paste
         )
 
     def _transcribe_and_paste(self, samples, duration: float, paste: bool = True) -> dict[str, Any] | None:
@@ -574,25 +655,25 @@ class Engine:
 
     def _deliver(
         self, raw: str, language: str, samples, duration: float, started: float, paste: bool = True,
-        before_paste: Callable[[], None] | None = None,
+        before_paste: Callable[[], None] | None = None, typer: livetype.LiveTyper | None = None,
     ) -> dict[str, Any] | None:
-        """Text pipeline, paste, history. started: when the user let go, so process_ms is the wait they felt."""
+        """Text pipeline, paste, history. started: when the user let go, so process_ms is the wait they felt.
+        typer: text already typed while speaking; then only its end is corrected instead of pasting everything."""
         s = self.settings
         store = self._require_store()
-        vocabulary = store.vocabulary()
         app, title = self._target
         category = output.categorize(app, title, s["style_apps"])
-        processed = pipeline.process(
-            raw, category, s, store.corrections(), store.snippets(), vocabulary, llm.polish,
-            style.build_context(store.style_edits(category)),
-        )
+        processed = self._process_text(raw, polish=True)
         if not processed.text:
             return None
-        pasted = paste and not (s["copy_fallback"] and not output.focused_text_input())
-        if pasted:
-            if before_paste:
-                before_paste()
-            output.paste_text(processed.text, s["restore_clipboard"])
+        if typer:
+            pasted = paste and livetype.edit_field(typer, processed.text, s["restore_clipboard"])
+        else:
+            pasted = paste and not (s["copy_fallback"] and not output.focused_text_input())
+            if pasted:
+                if before_paste:
+                    before_paste()
+                output.paste_text(processed.text, s["restore_clipboard"])
         audio_path = None
         if s["keep_audio"] and self.account_dir:
             path = self.account_dir / "audio" / f"{int(time.time() * 1000)}.wav"
@@ -608,6 +689,18 @@ class Engine:
         item["pasted"] = pasted
         self._prune_audio(store)
         return item
+
+    def _process_text(self, raw: str, polish: bool) -> pipeline.PipelineResult:
+        """Raw Whisper text to the text for the target app. Live typing skips the LLM: it is slow, and its result
+        could reword what is already in the field."""
+        s = self.settings
+        store = self._require_store()
+        app, title = self._target
+        category = output.categorize(app, title, s["style_apps"])
+        return pipeline.process(
+            raw, category, s, store.corrections(), store.snippets(), store.vocabulary(), llm.polish if polish else None,
+            style.build_context(store.style_edits(category)),
+        )
 
     @staticmethod
     def _prune_audio(store: Store) -> None:
@@ -1218,6 +1311,8 @@ class Engine:
     async def api_set_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         new = config.update_settings(self.settings, patch)
         self._check_hotkeys(new)  # validate before anything changes, so a bad value is never saved
+        if "dictation_live_mode" in patch and patch["dictation_live_mode"] not in LIVE_MODES:
+            raise ValueError(f"Unbekannte Anzeige: {patch['dictation_live_mode']}")
         if "hotkey" in patch or "tap_for_hands_free" in patch:
             self.hotkey.configure(new["hotkey"], new["tap_for_hands_free"])
         if "session_hotkey" in patch:

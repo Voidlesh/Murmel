@@ -74,7 +74,7 @@ def engine(tmp_path, monkeypatch):
     account = eng.accounts.register("Ann", "ann@example.de", "geheim123")
     eng._activate(account)
     eng.settings = {**eng.settings, "duck_audio": False, "keep_audio": False, "remove_fillers": False, "beam_size": 5,
-                    "voice_commands": False}
+                    "voice_commands": False, "dictation_live_mode": "overlay"}  # typing mode: test_dictation_type.py
     eng.recorder = FakeRecorder()
     eng.transcriber = FakeTranscriber()
     eng.state = "idle"

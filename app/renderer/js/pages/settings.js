@@ -54,8 +54,10 @@ export function init(el, context) {
         <div class="hotkey-picker"><span class="kbd" id="set-session-label"></span>
           <button class="btn" id="set-session-record"><span class="ic i-keyboard"></span>Aufnehmen</button>
           <button class="btn btn-ghost" id="set-session-clear" title="Sitzungs-Taste entfernen" aria-label="Sitzungs-Taste entfernen"><span class="ic i-x"></span></button></div></div>
-      <div class="setting-row"><div><b>Text beim Sprechen zeigen</b><p class="hint-text">Schreibt beim Diktieren schon während des Sprechens grau und kursiv an die Schreibmarke, was du sagst. Beim Loslassen kommt der fertige Text. Findet Murmel die Schreibmarke nicht, erscheint der Text über der Island. Braucht etwas mehr Rechenleistung.</p></div>
+      <div class="setting-row"><div><b>Text beim Sprechen zeigen</b><p class="hint-text">Zeigt schon während des Sprechens, was du sagst. Beim Loslassen kommt der fertige Text.</p></div>
         <label class="switch"><input type="checkbox" id="set-live"/><i></i></label></div>
+      <div class="setting-row"><div><b>So erscheint der Text</b><p class="hint-text">„Direkt ins Feld“ schreibt laufend mit, während du sprichst, und bessert beim Loslassen das Ende nach. Wechselst du währenddessen das Fenster, klickst woanders hin oder markierst etwas, hört Murmel auf zu schreiben und löscht nichts. „Grau an der Schreibmarke“ zeigt den Text nur als Vorschau. Die Vorschau erscheint auch, wenn Murmel das Textfeld nicht auslesen kann oder die Diktier-Taste eine Tastenkombination ist.</p></div>
+        <select class="select narrow" id="set-live-mode"><option value="type">Direkt ins Feld</option><option value="overlay">Grau an der Schreibmarke</option></select></div>
       <div class="setting-row"><div><b>Tippen für Freihand-Modus</b><p class="hint-text">Kurzes Antippen startet eine Aufnahme ohne Halten.</p></div>
         <label class="switch"><input type="checkbox" id="set-tap"/><i></i></label></div>
       <div class="setting-row"><div><b>Sounds</b><p class="hint-text">Kurzer Ton bei Start und Ende.</p></div>
@@ -96,6 +98,7 @@ export function init(el, context) {
 
   bind('#set-name', 'change', (e) => ({ user_name: e.target.value.trim() }));
   bind('#set-live', 'change', (e) => ({ dictation_live_text: e.target.checked }));
+  bind('#set-live-mode', 'change', (e) => ({ dictation_live_mode: e.target.value }));
   bind('#set-tap', 'change', (e) => ({ tap_for_hands_free: e.target.checked }));
   bind('#set-sounds', 'change', (e) => ({ sounds: e.target.checked }));
   bind('#set-duck', 'change', (e) => ({ duck_audio: e.target.checked }));
@@ -235,6 +238,9 @@ function render() {
   root.querySelector('#set-hotkey-preset').innerHTML = presets
     .map((h) => `<option value="${escapeHtml(h)}" ${h === s.hotkey ? 'selected' : ''}>${escapeHtml(hotkeyLabel(h))}</option>`).join('');
   root.querySelector('#set-live').checked = s.dictation_live_text;
+  // the engine treats any other stored value as the preview
+  root.querySelector('#set-live-mode').value = (s.dictation_live_mode ?? 'type') === 'type' ? 'type' : 'overlay';
+  root.querySelector('#set-live-mode').disabled = !s.dictation_live_text;
   root.querySelector('#set-tap').checked = s.tap_for_hands_free;
   root.querySelector('#set-sounds').checked = s.sounds;
   root.querySelector('#set-duck').checked = s.duck_audio;

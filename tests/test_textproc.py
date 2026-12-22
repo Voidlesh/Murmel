@@ -1,3 +1,4 @@
+from engine import textproc
 from engine.textproc import (
     Correction,
     Snippet,
@@ -84,3 +85,36 @@ def test_learn_ignores_large_rewrites():
 def test_count_words():
     assert count_words("Hallo Welt, wie geht's?") == 4
     assert count_words("") == 0
+
+
+def test_ellipses_from_a_dictation_cut_do_not_pile_up():
+    text = "Also wie wenn ich einfach diese Entferntaste... ...halte, dann löscht es alles."
+    assert textproc.remove_fillers(textproc.remove_hesitations(text)) == (
+        "Also wie wenn ich einfach diese Entferntaste halte, dann löscht es alles."
+    )
+
+
+def test_a_hesitation_before_a_lowercase_word_is_dropped():
+    assert textproc.remove_hesitations("Ich kann erstmal... mäßig leer sein.") == "Ich kann erstmal mäßig leer sein."
+
+
+def test_a_lone_um_with_dots_is_a_filler():
+    assert textproc.remove_hesitations("Um... Okay, dann teste ich. Checkst du? Um... Also gut.") == (
+        "Okay, dann teste ich. Checkst du? Also gut."
+    )
+
+
+def test_um_as_a_word_and_dots_before_a_new_sentence_stay():
+    assert textproc.remove_hesitations("Wir treffen uns um drei. Ich weiß nicht... Ganz gut.") == (
+        "Wir treffen uns um drei. Ich weiß nicht... Ganz gut."
+    )
+
+
+def test_the_context_for_the_next_piece_does_not_end_in_dots():
+    assert textproc.strip_trailing_ellipsis("Also das was ich sag...") == "Also das was ich sag"
+    assert textproc.strip_trailing_ellipsis("Fertig.") == "Fertig."
+
+
+def test_a_hesitation_before_a_lowercase_word_goes_with_its_dots():
+    assert textproc.remove_hesitations("Hm... ja, genau.") == "Ja, genau."
+    assert textproc.remove_hesitations("Um... zehn Uhr passt.") == "Zehn Uhr passt."

@@ -34,7 +34,8 @@ DEFAULTS: dict[str, Any] = {
     "session_keep_audio": True,
     "session_system_audio": True,  # the other side of a call, via WASAPI loopback
     "session_source": "both",  # both | desktop | mic: what a new session records by default
-    "dictation_live_text": True,  # grey italic text at the text cursor while dictating (uses more compute)
+    "dictation_live_text": True,  # show the text while dictating
+    "dictation_live_mode": "type",  # type: the words go straight into the field while speaking; overlay: grey text at the cursor
     "session_live_text": True,  # notes sessions: text appears while someone is still speaking; chosen per session at the start
     "remove_fillers": True,
     "voice_commands": True,
