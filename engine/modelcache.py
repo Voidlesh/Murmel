@@ -1,12 +1,13 @@
 """Keeps an int8 copy of the speech model on disk, so loading it does not convert it again every time.
 
-The published models store float16 weights. CTranslate2 turns them into int8 on every load, which took most of the
-loading time and about 2 GB of memory. This module does the same conversion once, with CTranslate2's own formula
+The published models store float16 weights. CTranslate2 turns them into int8 on every load, which took about half of the
+loading time and 1 GB of memory. This module does the same conversion once, with CTranslate2's own formula
 (ctranslate2/specs/model_spec.py), so the copy holds exactly the weights the library would compute itself.
 """
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import struct
@@ -44,6 +45,8 @@ class _Variable:
 
 def prepared_model(name: str) -> Path | None:
     """Folder of the int8 copy, created on first use. None when there is none: then the original model is used."""
+    if Path(name).is_dir():  # the user's own model folder: it may change, and nothing here would notice
+        return None
     target = _target(name)
     if (target / MODEL_FILE).is_file():
         return target
@@ -55,8 +58,11 @@ def prepared_model(name: str) -> Path | None:
 
 
 def discard(name: str) -> None:
-    """Remove a copy that does not load; the next start creates it again."""
-    shutil.rmtree(_target(name), ignore_errors=True)
+    """Remove a copy that does not work; the next start creates it again."""
+    try:
+        shutil.rmtree(_target(name))
+    except OSError:  # a file is in use; _prepare removes what is left
+        log.exception("Beschädigte Modell-Kopie konnte nicht ganz gelöscht werden")
 
 
 def _target(name: str) -> Path:
@@ -79,6 +85,8 @@ def _downloaded(name: str) -> Path:
 def _prepare(source: Path, target: Path) -> Path | None:
     started = time.monotonic()
     target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():  # rest of a discarded copy; it would block the rename, so fail before the slow conversion
+        shutil.rmtree(target)
     size = (source / MODEL_FILE).stat().st_size
     if shutil.disk_usage(target.parent).free < size:  # the copy needs about half of this
         log.warning("Zu wenig Speicherplatz für die schnell ladende Modell-Kopie")
@@ -125,6 +133,8 @@ def quantize(source: Path, target: Path) -> bool:
                 _write_variable(out, variable.name, weights.shape, "int8", weights.tobytes())
                 _write_variable(out, f"{variable.name}_scale", scale.shape, "float32", scale.tobytes())
             out.write(aliases)
+            out.flush()
+            os.fsync(out.fileno())  # the final name must never point to a file that a power cut left incomplete
     return True
 
 

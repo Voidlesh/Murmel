@@ -113,35 +113,35 @@ class Transcriber:
                     raise RuntimeError("Keine nutzbare NVIDIA-Grafikkarte gefunden")
                 model = self._open(model_name, "cuda", CUDA_COMPUTE_TYPE)
                 self.device = "cuda"
-                self._warmup(model)
                 return model
             except Exception:  # noqa: BLE001 - any CUDA/cuDNN failure means fall back
                 log.exception("CUDA nicht nutzbar, falle auf CPU zurück")
                 if device == "cuda":
                     raise
         self.model_name = model_name if device == "cpu" else CPU_FALLBACK_MODEL
-        model = self._open(self.model_name, "cpu", "int8")
-        self._warmup(model)
-        return model
+        return self._open(self.model_name, "cpu", "int8")
 
-    @staticmethod
-    def _open(model_name: str, device: str, compute_type: str) -> FittedWhisper:
+    @classmethod
+    def _open(cls, model_name: str, device: str, compute_type: str) -> FittedWhisper:
         """Load the int8 copy, or the original when there is no copy or it is damaged."""
         copy = modelcache.prepared_model(model_name)
         if copy is None:
-            return FittedWhisper(model_name, device=device, compute_type=compute_type)
+            return cls._ready(model_name, device, compute_type)
         try:
-            return FittedWhisper(str(copy), device=device, compute_type=compute_type)
-        except Exception:  # noqa: BLE001 - only a damaged copy if the original loads
-            log.exception("Modell-Kopie lädt nicht, versuche das Original")
-            model = FittedWhisper(model_name, device=device, compute_type=compute_type)
-            modelcache.discard(model_name)
-            return model
+            return cls._ready(str(copy), device, compute_type)
+        except Exception:  # noqa: BLE001 - only a damaged copy if the original works
+            log.exception("Modell-Kopie funktioniert nicht, versuche das Original")
+        model = cls._ready(model_name, device, compute_type)
+        modelcache.discard(model_name)
+        return model
 
     @staticmethod
-    def _warmup(model: WhisperModel) -> None:
-        segments, _ = model.transcribe(np.zeros(16000, dtype=np.float32), beam_size=1, language="de")
+    def _ready(model: str, device: str, compute_type: str) -> FittedWhisper:
+        """Load a model and run it once: some faults (cuDNN, a missing file) only show when it computes."""
+        whisper = FittedWhisper(model, device=device, compute_type=compute_type)
+        segments, _ = whisper.transcribe(np.zeros(16000, dtype=np.float32), beam_size=1, language="de")
         list(segments)
+        return whisper
 
     def transcribe(
         self, audio: np.ndarray, language: str | None, beam_size: int, vocabulary: list[str], strict: bool = False,

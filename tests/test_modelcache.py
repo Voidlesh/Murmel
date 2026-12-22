@@ -109,16 +109,88 @@ def test_a_damaged_copy_is_replaced_by_the_original_and_removed(original, monkey
     copy = modelcache.prepared_model("small")
     opened = []
 
-    def fake_model(path, **_kwargs):
+    def fake_model(path, *_args):
         opened.append(path)
         if path == str(copy):
             raise RuntimeError("model.bin is damaged")
         return "original model"
 
-    monkeypatch.setattr(stt, "FittedWhisper", fake_model)
+    monkeypatch.setattr(stt.Transcriber, "_ready", fake_model)
     assert stt.Transcriber._open("small", "cpu", "int8") == "original model"
     assert opened == [str(copy), "small"]
     assert not copy.exists()
+
+
+def test_a_copy_that_loads_but_cannot_compute_is_replaced_too(original, monkeypatch):
+    from engine import stt
+
+    copy = modelcache.prepared_model("small")
+
+    class Model:
+        def __init__(self, path, **_kwargs):
+            self.path = path
+
+        def transcribe(self, *_args, **_kwargs):
+            if self.path == str(copy):
+                raise ValueError("Invalid input features shape")
+            return iter(()), None
+
+    monkeypatch.setattr(stt, "FittedWhisper", Model)
+    assert stt.Transcriber._open("small", "cpu", "int8").path == "small"
+    assert not copy.exists()
+
+
+def test_the_rest_of_a_removed_copy_does_not_block_a_new_one(original):
+    copy = modelcache.prepared_model("small")
+    with open(copy / "config.json", encoding="utf-8"):  # in use, so Windows refuses to delete it
+        modelcache.discard("small")
+    (copy / modelcache.MODEL_FILE).unlink(missing_ok=True)
+    assert modelcache.prepared_model("small") == copy
+    assert (copy / modelcache.MODEL_FILE).is_file()
+
+
+def test_the_users_own_model_folder_is_used_directly(original):
+    assert modelcache.prepared_model(str(original)) is None
+    assert not (config.DATA_DIR / "models").exists()
+
+
+@pytest.mark.parametrize("local, network", [
+    ("complete", []), ("without model.bin", ["small"]), ("missing", ["small"]),
+])
+def test_the_network_is_only_asked_when_the_model_is_not_complete_here(tmp_path, monkeypatch, local, network):
+    from faster_whisper import utils
+
+    if local != "missing":
+        (tmp_path / "hub").mkdir()
+    if local == "complete":
+        write_model(tmp_path / "hub" / "model.bin", MODEL)
+    asked = []
+
+    def download_model(name, local_files_only=False):
+        if not local_files_only:
+            asked.append(name)
+        elif local == "missing":
+            raise FileNotFoundError(name)
+        return str(tmp_path / "hub")
+
+    monkeypatch.setattr(utils, "download_model", download_model)
+    assert modelcache._downloaded("small") == tmp_path / "hub"
+    assert asked == network
+
+
+def test_without_a_graphics_card_the_large_model_is_not_loaded(monkeypatch):
+    from engine import stt
+
+    opened = []
+    monkeypatch.setattr(stt.ctranslate2, "get_cuda_device_count", lambda: 0)
+    monkeypatch.setattr(stt.Transcriber, "_open", classmethod(lambda _cls, *args: opened.append(args)))
+
+    automatic = stt.Transcriber("large-v3-turbo", "auto")
+    assert (automatic.model_name, automatic.device) == (stt.CPU_FALLBACK_MODEL, "cpu")
+    assert opened == [(stt.CPU_FALLBACK_MODEL, "cpu", "int8")]
+    with pytest.raises(RuntimeError, match="Grafikkarte"):
+        stt.Transcriber("large-v3-turbo", "cuda")
+    assert len(opened) == 1
 
 
 def test_the_copy_stays_when_the_original_does_not_load_either(original, monkeypatch):
@@ -126,10 +198,10 @@ def test_the_copy_stays_when_the_original_does_not_load_either(original, monkeyp
 
     copy = modelcache.prepared_model("small")
 
-    def no_gpu(_path, **_kwargs):
+    def no_gpu(_path, *_args):
         raise RuntimeError("CUDA out of memory")
 
-    monkeypatch.setattr(stt, "FittedWhisper", no_gpu)
+    monkeypatch.setattr(stt.Transcriber, "_ready", no_gpu)
     with pytest.raises(RuntimeError, match="out of memory"):
         stt.Transcriber._open("small", "cuda", "int8_float32")
     assert copy.exists()
