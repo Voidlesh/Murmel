@@ -203,7 +203,7 @@ def _new_dictation(live: bool, model: str = "", device: str = "") -> _Dictation:
     min_s, max_s = DICTATION_SEGMENT_MIN_S, DICTATION_SEGMENT_MAX_S
     if model == PARAKEET:
         min_s, max_s = PARAKEET_CPU_PIECES_S if device == "cpu" else PARAKEET_GPU_PIECES_S
-    return _Dictation(Segmenter(min_s=min_s, max_s=max_s, pause_s=DICTATION_PAUSE_S), live, max_s)
+    return _Dictation(Segmenter(min_s=min_s, max_s=max_s, pause_s=DICTATION_PAUSE_S), live, preview_window_s=max_s)
 
 
 class Engine:
@@ -315,7 +315,11 @@ class Engine:
             await asyncio.to_thread(service.load)
         except Exception as exc:  # noqa: BLE001
             log.exception("Modell konnte nicht geladen werden")
-            await self._set_state("error", f"Modell-Fehler: {exc}")
+            if self._is_wanted(service):
+                await self._set_state("error", f"Modell-Fehler: {exc}")
+            return
+        if not self._is_wanted(service):  # another model was chosen meanwhile; its own load reports the state
+            await asyncio.to_thread(service.unload)
             return
         old, self.transcriber = self.transcriber, service
         if old is not None and hasattr(old, "unload"):
@@ -328,6 +332,9 @@ class Engine:
                 "text": service.note or "Achtung: Die Grafikkarte ist nicht nutzbar. Murmel nutzt das kleine CPU-Modell, "
                         "Transkripte werden ungenauer. NVIDIA-Treiber prüfen.",
             })
+
+    def _is_wanted(self, service: SttService) -> bool:
+        return service.wanted == (self.settings["model"], self.settings["device"])
 
     def _model_ready(self) -> bool:
         """True when a transcription can start right away, without loading the model first."""

@@ -2,8 +2,10 @@
 import ctypes
 import errno
 import hashlib
+import http.client
 import io
 import os
+import ssl
 import subprocess
 import sys
 import threading
@@ -97,7 +99,7 @@ def test_an_interrupted_download_is_not_used_and_continues_next_time(server, mon
     monkeypatch.setattr(parakeet, "MODEL", server.item())
     monkeypatch.setattr(parakeet, "DOWNLOAD_TRIES", 1)
     server.cut = 1000
-    with pytest.raises(RuntimeError, match="nicht ganz heruntergeladen.*Zum Fortsetzen Murmel neu starten"):
+    with pytest.raises(RuntimeError, match="nicht ganz heruntergeladen.*Murmel neu starten.*weiter, wo er war"):
         parakeet.model_path()
     assert not (data_dir / "models" / parakeet.MODEL_FILE).exists()
     assert parakeet.model_path().read_bytes() == server.content
@@ -110,6 +112,23 @@ def test_without_a_connection_the_message_says_so(server, monkeypatch):
     server.http.server_close()
     with pytest.raises(RuntimeError, match="Das Parakeet-Modell konnte nicht ganz heruntergeladen werden. Internetverbindung"):
         parakeet.model_path()
+
+
+@pytest.mark.parametrize("error", [
+    ssl.SSLError("bad record"), OSError(errno.ENETUNREACH, "network unreachable"), http.client.IncompleteRead(b""),
+])
+def test_any_fault_of_the_connection_is_tried_again(server, monkeypatch, error):
+    monkeypatch.setattr(parakeet, "MODEL", server.item())
+    real, faults = http.client.HTTPResponse.read, [error]
+
+    def read(self, amount=None):
+        if faults:
+            raise faults.pop()
+        return real(self, amount)
+
+    monkeypatch.setattr(http.client.HTTPResponse, "read", read)
+    assert parakeet.model_path().read_bytes() == server.content
+    assert len(server.ranges) == 2
 
 
 @pytest.fixture
@@ -262,8 +281,9 @@ def test_long_audio_is_cut_at_quiet_moments_without_losing_any(use_library):
 
     assert transcriber.transcribe(audio, "de", 1, []).text == "Teil Teil Teil"
     lengths = [piece.size / RATE for piece in library.runs]
-    assert lengths[0] == pytest.approx(25.1, abs=0.1) and lengths[1] == pytest.approx(25, abs=0.1)
-    assert np.array_equal(np.concatenate(library.runs), audio)
+    assert lengths[0] == pytest.approx(25.6, abs=0.1) and lengths[1] == pytest.approx(25.5, abs=0.1)
+    end = int(parakeet.END_SILENCE_S * RATE)
+    assert np.array_equal(np.concatenate([piece[:-end] for piece in library.runs]), audio)
 
 
 @pytest.mark.parametrize("seconds", [30.001, 45, 61])
@@ -279,6 +299,13 @@ def test_short_audio_is_padded_because_the_model_invents_words_on_it(use_library
     transcriber = parakeet.Transcriber(NAME, "cpu")
     transcriber.transcribe(np.ones(RATE // 5, np.float32), "de", 1, [])
     assert library.runs[-1].size == RATE and library.runs[-1].sum() == RATE // 5
+
+
+def test_silence_follows_the_audio_because_the_model_invents_an_ending_without_it(use_library):
+    library = use_library(FakeLibrary())
+    transcriber = parakeet.Transcriber(NAME, "cpu")
+    transcriber.transcribe(np.ones(RATE * 3, np.float32), "de", 1, [])
+    assert library.runs[-1].size == RATE * 3.5 and not library.runs[-1][RATE * 3:].any()
 
 
 def test_a_failed_transcription_reports_the_librarys_reason(use_library):
@@ -323,6 +350,19 @@ def test_a_damaged_model_is_fetched_again_and_then_works(use_library, monkeypatc
     transcriber = parakeet.Transcriber(NAME, device)
     assert fetched == [library.model] and transcriber.note == ""
     assert transcriber.device == ("cpu" if device == "cpu" else "vulkan")
+
+
+def test_a_failed_download_is_not_blamed_on_the_graphics_card(use_library, monkeypatch):
+    library = use_library(FakeLibrary())
+
+    def fetch(_item, _target):
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(parakeet, "_fetch", fetch)
+    for device in ("auto", "cuda"):
+        library.model.write_bytes(b"mod")
+        with pytest.raises(parakeet.DownloadError, match="^Das Parakeet-Modell konnte nicht ganz heruntergeladen"):
+            parakeet.Transcriber(NAME, device)
 
 
 def test_after_a_crash_while_loading_the_model_is_checked_first(use_library, monkeypatch, caplog):
@@ -410,8 +450,8 @@ def test_the_app_tells_the_user_why_the_model_runs_differently(monkeypatch, mode
     from engine import server
 
     class Service:
-        def __init__(self, *_args):
-            self.model_name, self.device, self.note = model, "cpu", note
+        def __init__(self, *wanted):
+            self.wanted, self.model_name, self.device, self.note = wanted, model, "cpu", note
 
         def load(self):
             pass
@@ -455,3 +495,42 @@ def test_a_card_that_fails_only_after_unloading_is_reported_once():
     engine.broadcast = broadcast
     asyncio.run(dictate_twice())
     assert sent == [{"type": "notice", "warning": True, "text": "Parakeet rechnet auf dem Prozessor"}]
+
+
+@pytest.mark.parametrize("slow_fails", [False, True])
+def test_the_model_chosen_last_runs_even_when_an_earlier_choice_is_ready_later(monkeypatch, slow_fails):
+    import asyncio
+
+    from engine import server
+
+    may_finish, unloaded = threading.Event(), []
+
+    class Service:
+        note = ""
+
+        def __init__(self, model, device):
+            self.wanted, self.model_name, self.device = (model, device), model, "cuda"
+
+        def load(self):
+            if self.model_name == NAME:
+                assert may_finish.wait(5)
+                if slow_fails:
+                    raise RuntimeError("kein Netz")
+
+        def unload(self):
+            unloaded.append(self.model_name)
+
+    async def choose_two():
+        engine.settings = {**engine.settings, "model": NAME}
+        first = asyncio.create_task(engine._load_model())
+        await asyncio.sleep(0)
+        engine.settings = {**engine.settings, "model": "large-v3-turbo"}
+        await engine._load_model()
+        may_finish.set()
+        await first
+
+    monkeypatch.setattr(server, "SttService", Service)
+    engine = server.Engine()
+    asyncio.run(choose_two())
+    assert engine.transcriber.model_name == "large-v3-turbo" and engine.state == "idle"
+    assert unloaded == ([] if slow_fails else [NAME])

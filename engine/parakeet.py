@@ -17,7 +17,6 @@ import os
 import shutil
 import threading
 import time
-import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterator
@@ -39,6 +38,7 @@ MAX_PIECE_S = 30.0  # longer audio is cut into pieces of at most this length
 CUT_WINDOW_S = 10.0  # the cut is at the quietest moment of the last seconds before the limit
 CUT_BLOCK_S = 0.1
 MIN_AUDIO_S = 1.0  # shorter audio is padded with silence; on 0.2 s of it the model invents words
+END_SILENCE_S = 0.5  # added to all audio: when it stops in the middle of a sentence, the model invents an ending
 DOWNLOAD_TIMEOUT_S = 30.0  # without any data for this long, the connection counts as lost
 DOWNLOAD_CHUNK = 1 << 20
 DOWNLOAD_TRIES = 5  # a lost connection is picked up again this often, continuing where it stopped
@@ -66,6 +66,10 @@ MODEL = Download(
     940663680, "4d69a4a6683f4f2d952bad794c1357ca6eb628027695b4699c5a9ad4cd07d757", "Das Parakeet-Modell",
 )
 MODEL_FILE = "parakeet-tdt-0.6b-v3-q8_0.gguf"
+
+
+class DownloadError(RuntimeError):
+    """A file could not be fetched or stored. Says nothing about the graphics card."""
 
 
 class LibraryError(RuntimeError):
@@ -134,16 +138,17 @@ def _explained(item: Download) -> Iterator[None]:
     """Problems with the disk or the connection as a message that says what to do."""
     try:
         yield
-    except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
-        raise RuntimeError(
-            f"{item.label} konnte nicht ganz heruntergeladen werden. Internetverbindung prüfen. {RETRY_HINT} ({exc})"
+    except ConnectionError as exc:
+        raise DownloadError(
+            f"{item.label} konnte nicht ganz heruntergeladen werden. Internetverbindung prüfen. {RETRY_HINT} "
+            f"Der Download geht dann weiter, wo er war. ({exc})"
         ) from exc
     except OSError as exc:
         if exc.errno == errno.ENOSPC:
-            raise RuntimeError(
-                f"{item.label} braucht {item.size / 1e9:.1f} GB, dafür ist zu wenig Speicherplatz frei. {RETRY_HINT}"
+            raise DownloadError(
+                f"{item.label} konnte nicht gespeichert werden: zu wenig Speicherplatz frei. Parakeet braucht etwa 1 GB. {RETRY_HINT}"
             ) from exc
-        raise RuntimeError(
+        raise DownloadError(
             f"{item.label} konnte nicht gespeichert werden. Virenscanner und Rechte für den Ordner {_models_dir()} prüfen. "
             f"{RETRY_HINT} ({exc})"
         ) from exc
@@ -180,17 +185,26 @@ def _fetch(item: Download, target: Path) -> Path:
             if partial.stat().st_size >= item.size:
                 break
             raise ConnectionError("Verbindung abgebrochen")
-        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
+        except ConnectionError as exc:
             if attempt == DOWNLOAD_TRIES:
                 raise
             log.warning("Download unterbrochen (%s), Versuch %d von %d", exc, attempt + 1, DOWNLOAD_TRIES)
             time.sleep(RETRY_PAUSE_S)
     if not _is_intact(partial, item.sha256):
         partial.unlink()
-        raise RuntimeError(f"{item.label} ist beschädigt angekommen (falsche Prüfsumme) und wurde gelöscht. {RETRY_HINT}")
+        raise DownloadError(f"{item.label} ist beschädigt angekommen (falsche Prüfsumme) und wurde gelöscht. {RETRY_HINT}")
     partial.replace(target)
     log.info("Heruntergeladen und geprüft: %s", target.name)
     return target
+
+
+@contextlib.contextmanager
+def _network() -> Iterator[None]:
+    """Every fault of the connection as ConnectionError. Many are plain OSErrors, like those of a full disk."""
+    try:
+        yield
+    except (OSError, http.client.HTTPException) as exc:
+        raise ConnectionError(str(exc) or type(exc).__name__) from exc
 
 
 def _receive(item: Download, partial: Path) -> None:
@@ -198,10 +212,16 @@ def _receive(item: Download, partial: Path) -> None:
     if done >= item.size:  # complete, or wrong in a way that the checksum finds
         return
     request = urllib.request.Request(item.url, headers={"Range": f"bytes={done}-"} if done else {})
-    with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_S) as response:
+    with _network():
+        response = urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_S)
+    with response:
         resumed = response.status == http.client.PARTIAL_CONTENT  # otherwise the server sends the whole file again
         with open(partial, "ab" if resumed else "wb") as file:
-            while chunk := response.read(DOWNLOAD_CHUNK):
+            while True:
+                with _network():
+                    chunk = response.read(DOWNLOAD_CHUNK)
+                if not chunk:
+                    break
                 file.write(chunk)
             file.flush()
             os.fsync(file.fileno())
@@ -288,6 +308,8 @@ class Transcriber:
             self._start(gpu=True)
             if self.device == "cpu":
                 raise RuntimeError("Keine Grafikkarte mit Vulkan gefunden")
+        except DownloadError:
+            raise
         except RuntimeError as exc:
             if device != "auto":
                 raise RuntimeError(f"Parakeet kann die Grafikkarte nicht nutzen: {exc}") from exc
@@ -344,7 +366,8 @@ class Transcriber:
             return SttResult(text, spoken, int((time.perf_counter() - started) * 1000))
 
     def _run(self, audio: np.ndarray) -> str:
-        padded = np.pad(audio, (0, max(0, int(MIN_AUDIO_S * SAMPLE_RATE) - audio.size)))
+        silence = max(int(END_SILENCE_S * SAMPLE_RATE), int(MIN_AUDIO_S * SAMPLE_RATE) - audio.size)
+        padded = np.pad(audio, (0, silence))
         samples = np.ascontiguousarray(padded, dtype=np.float32)
         pointer = self._lib.parakeet_capi_transcribe_pcm(self._ctx, samples.ctypes.data, samples.size, SAMPLE_RATE, 0)
         if not pointer:
