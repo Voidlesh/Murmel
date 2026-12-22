@@ -52,7 +52,7 @@ PIECE_REWRITE_MAX = 600  # characters: a finished piece (at most 30 s of speech)
 ANCHOR_WORDS = 2  # the last typed words that must be found again in the new text to append after them
 MISHEARD_MAX = 5  # so many typed words at the end may be misheard and are replaced to go on
 MISHEARD_REWRITE_MAX = 60  # characters: and so much text at most
-ANCHOR_SHIFT = 3  # words: a place found without the very last words must lie about where it is expected
+ANCHOR_SHIFT = 3  # words: the place to go on from must lie about where it is expected, or whole passages would repeat
 
 
 def _norm(word: str) -> str:
@@ -69,7 +69,7 @@ def live_target(typed: str, target: str, rewrite_max: int = LIVE_REWRITE_MAX) ->
     if not typed or delete <= rewrite_max:
         return target
     typed_words, target_words = typed.split(), target.split()
-    place = _place_after(typed_words, target_words)
+    place = _place_after(typed_words, target_words, ANCHOR_SHIFT)
     if place is not None:
         return typed + _after_words(target, place)
     for misheard in range(1, min(MISHEARD_MAX, len(typed_words) - ANCHOR_WORDS) + 1):

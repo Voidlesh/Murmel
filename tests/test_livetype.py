@@ -263,3 +263,10 @@ def test_switching_windows_while_selecting_sends_no_further_key(monkeypatch):
 
     assert not edit_field(typer, "y" * 40, keep_clipboard=False)
     assert typer.broken == livetype.BROKEN_WINDOW and not [k for k in keys if k[0] in ("key", "paste")]
+
+
+def test_a_phrase_said_before_does_not_bring_the_whole_passage_again():
+    typed = "Hallo? Ich glaube das ist ein guter Plan und wir sollten morgen anfangen das ist"
+    target = "Hallo, ich glaube das ist ein guter Plan und wir sollten morgen anfangen dass es klappt"
+    assert livetype.live_target(typed, target).count("guter Plan") == 1
+    assert livetype.live_target(typed, target).endswith("morgen anfangen dass es klappt")
