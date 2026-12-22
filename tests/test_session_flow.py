@@ -38,10 +38,10 @@ class FakeTranscriber:
     model_name = "fake"
     device = "cpu"
 
-    def transcribe(self, audio, language, beam_size, vocabulary, strict=False):
+    def transcribe(self, audio, language, beam_size, vocabulary, strict=False, draft=False):
         from engine.stt import SttResult
 
-        return SttResult(f"abschnitt {audio.size}", "de", 1)
+        return SttResult(f"{'entwurf' if draft else 'abschnitt'} {audio.size}", "de", 1)
 
 
 @pytest.fixture
@@ -228,8 +228,10 @@ def test_live_preview_is_sent_while_speech_is_still_open(engine):
 
     previews = [m for m in sent if m["type"] == "session_preview" and m["speaker"] == "you"]
     assert previews
-    assert previews[0]["text"].startswith("abschnitt")
+    assert previews[0]["text"].startswith("entwurf")
     assert previews[0]["start_s"] == 0.0
+    segments = [m["segment"]["text"] for m in sent if m["type"] == "session_segment"]
+    assert segments and all(text.startswith("abschnitt") for text in segments)  # only the final pass is saved
 
 
 def test_live_preview_can_be_switched_off_per_session(engine):

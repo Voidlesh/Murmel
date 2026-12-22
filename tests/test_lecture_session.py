@@ -59,7 +59,7 @@ class FakeTranscriber:
     def __init__(self) -> None:
         self.vocabularies: list[list[str]] = []
 
-    def transcribe(self, samples, language, beam_size, vocabulary, strict=False):
+    def transcribe(self, samples, language, beam_size, vocabulary, strict=False, draft=False):
         from engine.stt import SttResult
 
         self.vocabularies.append(list(vocabulary))

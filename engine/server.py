@@ -149,7 +149,7 @@ def _convert_to_wav(source: Path, target: Path) -> float:
     convert_in_child(source, target)
     return _wav_seconds(target)
 SESSION_TICK_S = 1.0  # how often the live audio is taken from the recorder
-PREVIEW_INTERVAL_S = 0.5  # pause between live previews, one pass on the GPU takes about 0.7 s with the large model
+PREVIEW_INTERVAL_S = 0.5  # pause between live previews, one draft pass on the GPU takes about 0.3 s with the large model
 PREVIEW_WINDOW_S = 10.0  # a preview only transcribes the newest seconds, so it stays cheap
 PREVIEW_MIN_S = 1.0  # shorter speech is too little to show
 PREVIEW_MAX_LAG_S = 3.0  # while finished segments wait this long for the model, previews pause: the final text has priority
@@ -435,19 +435,20 @@ class Engine:
         _start, tail = d.segmenter.pending(int(DICTATION_PREVIEW_WINDOW_S * audio.SAMPLE_RATE))
         if tail.size < int(PREVIEW_MIN_S * audio.SAMPLE_RATE) or audio.is_silent(tail):
             return
-        text = await asyncio.to_thread(self._transcribe_piece, d, tail, 1)
+        text = await asyncio.to_thread(self._transcribe_piece, d, tail, 1, True)
         if d.stopping:
             return
         d.tail = text
         await self._dictation_show(d)
 
-    def _transcribe_piece(self, d: _Dictation, samples: np.ndarray, beam_size: int) -> str:
+    def _transcribe_piece(self, d: _Dictation, samples: np.ndarray, beam_size: int, draft: bool = False) -> str:
         """One part of a dictation, with the text before it as context so the sentence continues across the cut."""
         if samples.size < int(MIN_PIECE_S * audio.SAMPLE_RATE) or audio.is_silent(samples):
             return ""
         vocabulary = self._require_store().vocabulary()
         context = d.text
         extra = {"context": context} if context else {}
+        extra |= {"draft": True} if draft else {}
         result = self.transcriber.transcribe(samples, self.settings["language"], beam_size, vocabulary, **extra)
         d.language = result.language or d.language
         return result.text.strip()
@@ -845,7 +846,7 @@ class Engine:
         start_s, tail = stream.segmenter.pending(int(PREVIEW_WINDOW_S * audio.SAMPLE_RATE))
         text = ""
         if tail.size >= int(PREVIEW_MIN_S * audio.SAMPLE_RATE) and not audio.is_silent(tail):
-            text = await asyncio.to_thread(self._transcribe_session_segment, live, tail)
+            text = await asyncio.to_thread(self._transcribe_session_segment, live, tail, True)
         await self.broadcast({
             "type": "session_preview", "session_id": live.id, "speaker": stream.speaker,
             "start_s": start_s, "text": text,
@@ -860,11 +861,15 @@ class Engine:
         row = self._require_store().add_session_segment(live.id, segment.start_s, segment.end_s, text, speaker=speaker)
         await self.broadcast({"type": "session_segment", "session_id": live.id, "segment": row})
 
-    def _transcribe_session_segment(self, live: "_LiveSession | _JobContext", samples: np.ndarray) -> str:
+    def _transcribe_session_segment(
+        self, live: "_LiveSession | _JobContext", samples: np.ndarray, draft: bool = False,
+    ) -> str:
         s = self.settings
         store = self._require_store()
         vocabulary = [*live.terms, *store.vocabulary()]
-        result = self.transcriber.transcribe(samples, live.language, s["beam_size"], vocabulary, strict=True)
+        extra = {"draft": True} if draft else {}
+        beam_size = 1 if draft else s["beam_size"]
+        result = self.transcriber.transcribe(samples, live.language, beam_size, vocabulary, strict=True, **extra)
         text = textproc.strip_hallucinations(result.text)
         text = textproc.remove_fillers(text) if s["remove_fillers"] else text
         return textproc.apply_corrections(text, store.corrections()).strip()

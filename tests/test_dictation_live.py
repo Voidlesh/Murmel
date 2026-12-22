@@ -49,8 +49,8 @@ class FakeTranscriber:
         self.fail_next = 0
         self.loaded = True
 
-    def transcribe(self, audio, language, beam_size, vocabulary, strict=False, context=""):
-        self.calls.append({"seconds": audio.size / SAMPLE_RATE, "beam": beam_size, "context": context})
+    def transcribe(self, audio, language, beam_size, vocabulary, strict=False, context="", draft=False):
+        self.calls.append({"seconds": audio.size / SAMPLE_RATE, "beam": beam_size, "context": context, "draft": draft})
         if self.fail_next:
             self.fail_next -= 1
             raise RuntimeError("GPU weg")
@@ -134,6 +134,9 @@ def test_the_newest_words_show_as_provisional_text(engine):
 
     previews = [c for c in engine.transcriber.calls if c["beam"] == 1]
     assert previews and previews[0]["seconds"] >= 1.0
+    assert all(c["draft"] for c in previews)
+    finals = [c for c in engine.transcriber.calls if c["beam"] != 1]
+    assert finals and not any(c["draft"] for c in finals)
     assert engine.pasted  # the pasted text comes from the full-quality pass, not the preview
 
 
