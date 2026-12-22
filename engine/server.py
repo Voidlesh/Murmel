@@ -158,7 +158,10 @@ DICTATION_TICK_S = 0.25  # how often the audio of a held key is cut and handed t
 DICTATION_SEGMENT_MIN_S = 3.0  # dictation pieces are shorter than lecture segments, so text appears while speaking
 DICTATION_SEGMENT_MAX_S = 12.0  # without a pause the piece is cut at the quietest moment before this
 DICTATION_PAUSE_S = 0.5  # a pause this long ends a dictation piece
-DICTATION_PREVIEW_WINDOW_S = 12.0  # the provisional text covers the whole part that is not cut yet
+# Parakeet takes no context, so it ends the sentence at every cut and sometimes mishears the words beside it. It is fast
+# enough to cut only long dictations (shortest, longest piece); on the CPU less so, there the wait after release counts.
+PARAKEET_GPU_PIECES_S = (20.0, 30.0)
+PARAKEET_CPU_PIECES_S = (10.0, 15.0)
 MIN_PIECE_S = 0.1  # shorter rests of a dictation are not worth a model pass
 IDLE_CHECK_S = 15.0  # how often the idle model is checked for unloading
 LEVEL_INTERVAL_S = 0.1  # mean of the scaled block levels per window
@@ -172,6 +175,7 @@ class _Dictation:
 
     segmenter: Segmenter
     live: bool  # show the text at the text cursor
+    preview_window_s: float = DICTATION_SEGMENT_MAX_S  # the provisional text covers the whole part that is not cut yet
     chunks: list[np.ndarray] = field(default_factory=list)  # the whole recording, for the WAV file
     pending: list[Segment] = field(default_factory=list)  # cut, not transcribed yet
     texts: list[str] = field(default_factory=list)  # transcribed pieces in order
@@ -195,9 +199,11 @@ class _Dictation:
         return " ".join(t for t in self.texts if t)
 
 
-def _new_dictation(live: bool) -> _Dictation:
-    segmenter = Segmenter(min_s=DICTATION_SEGMENT_MIN_S, max_s=DICTATION_SEGMENT_MAX_S, pause_s=DICTATION_PAUSE_S)
-    return _Dictation(segmenter, live)
+def _new_dictation(live: bool, model: str = "", device: str = "") -> _Dictation:
+    min_s, max_s = DICTATION_SEGMENT_MIN_S, DICTATION_SEGMENT_MAX_S
+    if model == PARAKEET:
+        min_s, max_s = PARAKEET_CPU_PIECES_S if device == "cpu" else PARAKEET_GPU_PIECES_S
+    return _Dictation(Segmenter(min_s=min_s, max_s=max_s, pause_s=DICTATION_PAUSE_S), live, max_s)
 
 
 class Engine:
@@ -212,6 +218,7 @@ class Engine:
         self.state_detail = "Sprachmodell wird geladen …"
         self.hands_free = False
         self.transcriber = None
+        self._told_note = ""  # the note about the model that the user has already seen
         self.loop: asyncio.AbstractEventLoop | None = None
         self._levels: list[list[float]] = []
         self._band_scalers = self._new_band_scalers()
@@ -314,6 +321,7 @@ class Engine:
         if old is not None and hasattr(old, "unload"):
             await asyncio.to_thread(old.unload)
         await self._set_state("idle", f"{self.transcriber.model_name} · {self.transcriber.device.upper()}")
+        self._told_note = service.note
         if service.note or self._stt_info()["fallback"]:
             await self.broadcast({
                 "type": "notice", "warning": True,
@@ -336,12 +344,16 @@ class Engine:
             return
         self._prefetch = asyncio.create_task(self._prefetch_run(t))
 
-    @staticmethod
-    async def _prefetch_run(t) -> None:
+    async def _prefetch_run(self, t) -> None:
         try:
             await asyncio.to_thread(t.load)
         except Exception:  # noqa: BLE001 - the transcription that needs it reports the error
             log.exception("Sprachmodell konnte nicht geladen werden")
+            return
+        note = getattr(t, "note", "")  # the graphics card can fail only now, long after the first start
+        if note and note != self._told_note:
+            await self.broadcast({"type": "notice", "warning": True, "text": note})
+        self._told_note = note
 
     async def _idle_unload_loop(self) -> None:
         """Ends the model process after the chosen idle time, so Murmel uses little memory while not dictating."""
@@ -398,7 +410,8 @@ class Engine:
         self.hands_free = False
         self._prefetch_model()
         await self._set_state("recording")
-        dictation = _new_dictation(bool(self.settings.get("dictation_live_text", True)))
+        live, t = bool(self.settings.get("dictation_live_text", True)), self.transcriber
+        dictation = _new_dictation(live, t.model_name, t.device)
         dictation.task = asyncio.create_task(self._dictation_loop(dictation))
         self._dictation = dictation
 
@@ -433,7 +446,7 @@ class Engine:
 
     async def _dictation_preview(self, d: _Dictation) -> None:
         d.last_preview = time.monotonic()
-        _start, tail = d.segmenter.pending(int(DICTATION_PREVIEW_WINDOW_S * audio.SAMPLE_RATE))
+        _start, tail = d.segmenter.pending(int(d.preview_window_s * audio.SAMPLE_RATE))
         if tail.size < int(PREVIEW_MIN_S * audio.SAMPLE_RATE) or audio.is_silent(tail):
             return
         text = await asyncio.to_thread(self._transcribe_piece, d, tail, 1, True)
@@ -1107,6 +1120,7 @@ class Engine:
 
     def _start_job(self, session: dict[str, Any], tracks: list[tuple[str, Path]]) -> None:
         previous = session["status"] if session["status"] not in ("processing", "recording") else "done"
+        self._prefetch_model()
         self._jobs[session["id"]] = asyncio.create_task(self._run_job(session, tracks, previous))
 
     async def _run_job(self, session: dict[str, Any], tracks: list[tuple[str, Path]], previous: str) -> None:

@@ -26,6 +26,7 @@ NAME = parakeet.MODEL_NAME
 @pytest.fixture(autouse=True)
 def data_dir(tmp_path, monkeypatch) -> Path:
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(parakeet, "RETRY_PAUSE_S", 0)
     monkeypatch.setenv(parakeet.DEVICE_ENV, "")  # the module changes it; this restores it afterwards
     return tmp_path
 
@@ -85,10 +86,18 @@ def test_a_wrong_checksum_keeps_nothing(server, monkeypatch, data_dir):
     assert [f.name for f in (data_dir / "models").iterdir()] == ["download.lock"]
 
 
-def test_an_interrupted_download_is_not_used_and_continues_next_time(server, monkeypatch, data_dir):
+def test_a_lost_connection_is_picked_up_again_where_it_stopped(server, monkeypatch):
     monkeypatch.setattr(parakeet, "MODEL", server.item())
     server.cut = 1000
-    with pytest.raises(RuntimeError, match="heruntergeladen"):
+    assert parakeet.model_path().read_bytes() == server.content
+    assert server.ranges == [None, "bytes=1000-"]
+
+
+def test_an_interrupted_download_is_not_used_and_continues_next_time(server, monkeypatch, data_dir):
+    monkeypatch.setattr(parakeet, "MODEL", server.item())
+    monkeypatch.setattr(parakeet, "DOWNLOAD_TRIES", 1)
+    server.cut = 1000
+    with pytest.raises(RuntimeError, match="nicht ganz heruntergeladen.*Zum Fortsetzen Murmel neu starten"):
         parakeet.model_path()
     assert not (data_dir / "models" / parakeet.MODEL_FILE).exists()
     assert parakeet.model_path().read_bytes() == server.content
@@ -99,32 +108,51 @@ def test_without_a_connection_the_message_says_so(server, monkeypatch):
     monkeypatch.setattr(parakeet, "MODEL", server.item())
     server.http.shutdown()
     server.http.server_close()
-    with pytest.raises(RuntimeError, match="Das Parakeet-Modell konnte nicht heruntergeladen werden. Internetverbindung"):
+    with pytest.raises(RuntimeError, match="Das Parakeet-Modell konnte nicht ganz heruntergeladen werden. Internetverbindung"):
         parakeet.model_path()
 
 
-def test_the_library_is_unpacked_with_its_license_and_without_the_archive(server, monkeypatch, data_dir):
+@pytest.fixture
+def library_archive(server, monkeypatch) -> FileServer:
     packed = io.BytesIO()
     with zipfile.ZipFile(packed, "w") as archive:
         for name in ("lib/parakeet.dll", "lib/LICENSE", "lib/README.md", "../outside.txt"):
             archive.writestr(name, name)
     server.content = packed.getvalue()
     monkeypatch.setattr(parakeet, "LIBRARY", server.item())
+    monkeypatch.setattr(parakeet, "DLL_SHA256", hashlib.sha256(b"lib/parakeet.dll").hexdigest())
+    return server
+
+
+def test_the_library_is_unpacked_with_its_license_and_without_the_archive(library_archive, data_dir):
     dll = parakeet.library_path()
     assert sorted(f.name for f in dll.parent.iterdir()) == ["LICENSE", "parakeet.dll"]
     assert sorted(f.name for f in (data_dir / "models").iterdir()) == ["download.lock", dll.parent.name]
-    assert parakeet.library_path() == dll and len(server.ranges) == 1
+    assert parakeet.library_path() == dll and len(library_archive.ranges) == 1
 
 
-def test_a_library_folder_that_lost_its_dll_is_replaced(server, monkeypatch, data_dir):
-    packed = io.BytesIO()
-    with zipfile.ZipFile(packed, "w") as archive:
-        archive.writestr("lib/parakeet.dll", "dll")
-        archive.writestr("lib/LICENSE", "license")
-    server.content = packed.getvalue()
-    monkeypatch.setattr(parakeet, "LIBRARY", server.item())
+def test_a_missing_or_damaged_dll_is_replaced_before_it_is_ever_loaded(library_archive):
     parakeet.library_path().unlink()  # what a virus scanner does
-    assert parakeet.library_path().read_bytes() == b"dll"
+    assert parakeet.library_path().read_bytes() == b"lib/parakeet.dll"
+    parakeet.library_path().write_bytes(b"\0" * 16)
+    assert parakeet.library_path().read_bytes() == b"lib/parakeet.dll"
+    assert len(library_archive.ranges) == 3
+
+
+@pytest.mark.parametrize("error, message", [
+    (OSError(errno.ENOSPC, "No space left on device"), "zu wenig Speicherplatz"),
+    (PermissionError(errno.EACCES, "Permission denied"), "Virenscanner und Rechte"),
+])
+def test_a_failure_while_unpacking_is_explained(library_archive, monkeypatch, error, message):
+    def fail(*_args):
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail)
+        with pytest.raises(RuntimeError, match=message) as caught:
+            parakeet.library_path()
+    assert "neu starten" in str(caught.value)
+    assert parakeet.library_path().is_file()  # the next try works
 
 
 def test_two_model_processes_at_once_download_only_once(server, monkeypatch):
@@ -150,21 +178,24 @@ def test_a_full_disk_is_not_reported_as_a_lost_connection(server, monkeypatch):
 class FakeLibrary:
     """parakeet.dll without a model. gpu: what the computer has; broken: the graphics card fails when it computes."""
 
+    model: Path  # set by use_library
+
     def __init__(self, gpu: bool = True, broken: bool = False, text: str = "Grüße aus Köln, schöne Straße.") -> None:
         self.gpu, self.broken, self.text = gpu, broken, text
         self.runs: list[np.ndarray] = []
         self.on_gpu, self.open_contexts, self.open_strings = False, 0, {}
 
     def parakeet_capi_load(self, path):
-        assert Path(path.decode("utf-8")).is_file()
+        if Path(path.decode("utf-8")).read_bytes() != b"model":
+            return None
         self.on_gpu = self.gpu and os.environ.get(parakeet.DEVICE_ENV) != "cpu"
         if self.on_gpu:
             os.write(2, b"[parakeet] pk::Backend using device: Vulkan0\n")
         self.open_contexts += 1
         return 1
 
-    def parakeet_capi_free(self, _ctx):
-        self.open_contexts -= 1
+    def parakeet_capi_free(self, ctx):
+        self.open_contexts -= 1 if ctx else 0
 
     def parakeet_capi_transcribe_pcm(self, _ctx, samples, count, rate, _decoder):
         assert rate == RATE
@@ -183,18 +214,22 @@ class FakeLibrary:
         return "Gerät verloren".encode()
 
     def parakeet_capi_load_error(self):
-        return b""
+        return b"see the log"
 
 
 @pytest.fixture
 def use_library(monkeypatch, data_dir):
-    folder = data_dir / "Jörg"
-    folder.mkdir()
-    (folder / "model.gguf").touch()
+    monkeypatch.setattr(config, "DATA_DIR", data_dir / "Jörg")
+    folder = data_dir / "Jörg" / "models"
+    folder.mkdir(parents=True)
+    (folder / parakeet.MODEL_FILE).write_bytes(b"model")
+    monkeypatch.setattr(parakeet, "MODEL", parakeet.Download(
+        "http://127.0.0.1:9/", 5, hashlib.sha256(b"model").hexdigest(), "Das Parakeet-Modell",
+    ))
 
     def install(library: FakeLibrary) -> FakeLibrary:
         monkeypatch.setattr(parakeet, "library_path", lambda: folder / "parakeet.dll")
-        monkeypatch.setattr(parakeet, "model_path", lambda: folder / "model.gguf")
+        library.model = folder / parakeet.MODEL_FILE
         monkeypatch.setattr(parakeet, "_open_library", lambda _path: library)
         return library
 
@@ -273,13 +308,42 @@ def test_what_the_library_printed_for_the_graphics_card_stays_in_the_log(use_lib
     assert "using device: Vulkan0" in caplog.text and "Gerät verloren" in caplog.text
 
 
+@pytest.mark.parametrize("device", ["auto", "cuda", "cpu"])
+def test_a_damaged_model_is_fetched_again_and_then_works(use_library, monkeypatch, device):
+    library = use_library(FakeLibrary())
+    fetched = []
+
+    def fetch(_item, target):
+        fetched.append(target)
+        target.write_bytes(b"model")
+        return target
+
+    monkeypatch.setattr(parakeet, "_fetch", fetch)
+    library.model.write_bytes(b"mod")
+    transcriber = parakeet.Transcriber(NAME, device)
+    assert fetched == [library.model] and transcriber.note == ""
+    assert transcriber.device == ("cpu" if device == "cpu" else "vulkan")
+
+
+def test_after_a_crash_while_loading_the_model_is_checked_first(use_library, monkeypatch, caplog):
+    library = use_library(FakeLibrary())
+    library.model.write_bytes(b"crashes the process")
+    left_behind = config.DATA_DIR / "parakeet-1.log"
+    left_behind.write_text("letzte Worte", encoding="utf-8")
+    monkeypatch.setattr(parakeet, "_fetch", lambda _item, target: (target.write_bytes(b"model"), target)[1])
+    parakeet.Transcriber(NAME, "auto")
+    assert library.open_contexts == 1 and "letzte Worte" in caplog.text
+    assert list(config.DATA_DIR.glob("parakeet-*.log")) == []
+
+
 def test_a_library_that_does_not_start_stops_before_the_model_download(monkeypatch, tmp_path):
     broken = tmp_path / "parakeet.dll"
     broken.write_bytes(b"not a library")
     monkeypatch.setattr(parakeet, "library_path", lambda: broken)
-    monkeypatch.setattr(parakeet, "model_path", lambda: pytest.fail("must not download the model"))
-    with pytest.raises(parakeet.LibraryError, match="Grafiktreiber aktualisieren"):
-        parakeet.Transcriber(NAME, "auto")
+    monkeypatch.setattr(parakeet, "model_path", lambda **_kwargs: pytest.fail("must not download the model"))
+    for device in ("auto", "cpu"):
+        with pytest.raises(parakeet.LibraryError, match="Grafiktreiber aktualisieren oder ein anderes Sprachmodell"):
+            parakeet.Transcriber(NAME, device)
 
 
 @pytest.fixture
@@ -315,8 +379,9 @@ def test_a_library_that_does_not_start_falls_back_to_the_small_whisper_model(mon
     _transcriber, note = sttproc._load_transcriber(NAME, "auto")
     assert whisper == [("small", "cpu")]
     assert "Parakeet startet auf diesem PC nicht." in note and "kleine CPU-Modell" in note
-    with pytest.raises(parakeet.LibraryError):
-        sttproc._load_transcriber(NAME, "cuda")
+    for device in ("cuda", "cpu"):  # chosen on purpose, so the reason is shown instead of another model
+        with pytest.raises(parakeet.LibraryError):
+            sttproc._load_transcriber(NAME, device)
 
 
 def test_a_failed_download_is_reported_instead_of_replaced(monkeypatch, whisper):
@@ -363,3 +428,30 @@ def test_the_app_tells_the_user_why_the_model_runs_differently(monkeypatch, mode
     notices = [m["text"] for m in sent if m["type"] == "notice"]
     assert len(notices) == 1 and expected in notices[0]
     assert engine._stt_info()["fallback"] is fallback
+
+
+def test_a_card_that_fails_only_after_unloading_is_reported_once():
+    import asyncio
+
+    from engine import server
+
+    class Service:
+        model_name, device, note, loaded = NAME, "vulkan", "", False
+
+        def load(self):
+            self.device, self.note = "cpu", "Parakeet rechnet auf dem Prozessor"
+
+    engine, sent = server.Engine(), []
+    engine.transcriber = Service()
+
+    async def broadcast(message):
+        sent.append(message)
+
+    async def dictate_twice():
+        for _ in range(2):
+            engine._prefetch_model()
+            await engine._prefetch
+
+    engine.broadcast = broadcast
+    asyncio.run(dictate_twice())
+    assert sent == [{"type": "notice", "warning": True, "text": "Parakeet rechnet auf dem Prozessor"}]

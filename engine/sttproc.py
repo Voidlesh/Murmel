@@ -29,6 +29,8 @@ CONNECT_TIMEOUT_S = 60.0  # process start and imports; a cold disk after boot ca
 LOAD_TIMEOUT_S = 900.0  # the first start downloads the model (about 1.6 GB)
 STOP_TIMEOUT_S = 5.0
 POLL_S = 0.25
+# a failed load is not repeated by itself, and choosing the same model again changes nothing
+RETRY_HINT = "Zum Fortsetzen Murmel neu starten oder kurz ein anderes Sprachmodell wählen und dann wieder dieses."
 MAX_CONTEXT_CHARS = 200  # text before a dictation piece, so Whisper continues the sentence instead of starting anew
 
 
@@ -183,7 +185,7 @@ class SttService:
                 raise RuntimeError("Der Prozess für das Sprachmodell ist abgestürzt")
             if deadline is not None and time.monotonic() > deadline:
                 self._close()
-                raise RuntimeError("Das Sprachmodell lädt zu lange")
+                raise RuntimeError(f"Das Sprachmodell lädt zu lange. Ein begonnener Download geht weiter, wo er war. {RETRY_HINT}")
         return self._conn.recv()
 
     def _close(self) -> bool:

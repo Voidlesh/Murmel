@@ -69,16 +69,16 @@ export function init(el, context) {
 
     <h2 class="section-title">Sprache & Erkennung</h2>
     <div class="settings-list card">
-      <div class="setting-row"><div><b>Sprache</b><p class="hint-text">Feste Sprache ist schneller und genauer als „Automatisch“.</p></div>
+      <div class="setting-row"><div><b>Sprache</b><p class="hint-text">Bei Whisper ist eine feste Sprache schneller und genauer als „Automatisch“. Parakeet erkennt die Sprache immer selbst.</p></div>
         <select class="select narrow" id="set-lang">${LANGUAGES.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
       <div class="setting-row"><div><b>Mikrofon</b></div><select class="select narrow" id="set-mic"></select></div>
-      <div class="setting-row"><div><b>Sprachmodell</b><p class="hint-text">Wird beim ersten Wechsel einmalig heruntergeladen. Parakeet erkennt 25 europäische Sprachen von selbst (Türkisch gehört nicht dazu). Es hört nicht auf Wörterbuch und Fachbegriffe, deine Ersetzungen wirken weiter.</p></div>
+      <div class="setting-row"><div><b>Sprachmodell</b><p class="hint-text">Wird beim ersten Wechsel einmalig heruntergeladen. Parakeet kann 25 europäische Sprachen (Türkisch gehört nicht dazu). Es hört nicht auf Wörterbuch und Fachbegriffe, deine Ersetzungen wirken weiter.</p></div>
         <select class="select narrow" id="set-model">${MODELS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
       <div class="setting-row"><div><b>Sprachmodell entladen</b><p class="hint-text">Gibt Arbeits- und Grafikspeicher frei, wenn du eine Weile nicht diktierst. Beim nächsten Diktat lädt es neu, während du schon sprichst.</p></div>
         <select class="select narrow" id="set-unload">${UNLOAD_OPTIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
       <div class="setting-row"><div><b>Rechenwerk</b><p class="hint-text">GPU ist um ein Vielfaches schneller. Whisper nutzt CUDA, Parakeet Vulkan.</p></div>
         <select class="select narrow" id="set-device"><option value="auto">Automatisch</option><option value="cuda">GPU</option><option value="cpu">CPU</option></select></div>
-      <div class="setting-row"><div><b>Genauigkeit</b><p class="hint-text">Höhere Beam-Suche = minimal genauer, etwas langsamer.</p></div>
+      <div class="setting-row"><div><b>Genauigkeit</b><p class="hint-text">Höhere Beam-Suche = minimal genauer, etwas langsamer. Wirkt nur bei Whisper.</p></div>
         <div class="segmented" id="set-beam"><button data-beam="1">Schnell</button><button data-beam="3">Mittel</button><button data-beam="5">Genau</button></div></div>
     </div>
 

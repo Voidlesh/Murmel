@@ -17,16 +17,17 @@ import os
 import shutil
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from . import config
-from .sttproc import SttResult
+from .sttproc import RETRY_HINT, SttResult
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +41,8 @@ CUT_BLOCK_S = 0.1
 MIN_AUDIO_S = 1.0  # shorter audio is padded with silence; on 0.2 s of it the model invents words
 DOWNLOAD_TIMEOUT_S = 30.0  # without any data for this long, the connection counts as lost
 DOWNLOAD_CHUNK = 1 << 20
+DOWNLOAD_TRIES = 5  # a lost connection is picked up again this often, continuing where it stopped
+RETRY_PAUSE_S = 2.0
 LOCK_POLL_S = 0.5
 
 
@@ -57,6 +60,7 @@ LIBRARY = Download(
 )
 LIBRARY_FOLDER = "parakeet.cpp-0.6.1"
 LIBRARY_FILES = ("parakeet.dll", "LICENSE")
+DLL_SHA256 = "41ecf02049c46b0b141d32d88985116569dd8bda815e8f759be1397386d05b9d"
 MODEL = Download(
     "https://huggingface.co/mudler/parakeet-cpp-gguf/resolve/07a08a3a405d20c5434b9a1442f6e6cf571f57ad/tdt-0.6b-v3-q8_0.gguf",
     940663680, "4d69a4a6683f4f2d952bad794c1357ca6eb628027695b4699c5a9ad4cd07d757", "Das Parakeet-Modell",
@@ -74,37 +78,75 @@ def _models_dir() -> Path:
 
 
 def library_path() -> Path:
-    """parakeet.dll, downloaded and unpacked on first use."""
+    """parakeet.dll, downloaded and unpacked on first use. Checked every time (about 0.1 s): a damaged DLL would crash the
+    process or look like a missing graphics driver."""
     folder = _models_dir() / LIBRARY_FOLDER
     dll = folder / LIBRARY_FILES[0]
-    if dll.is_file():
-        return dll
-    with _download_lock():
-        if dll.is_file():  # another model process was faster
+    with _explained(LIBRARY):
+        if _is_intact(dll, DLL_SHA256):
             return dll
-        archive = _fetch(LIBRARY, folder.with_name(f"{LIBRARY_FOLDER}.zip"))
-        unpacked = folder.with_name(f"{LIBRARY_FOLDER}.partial")
-        shutil.rmtree(unpacked, ignore_errors=True)
-        unpacked.mkdir()
-        with zipfile.ZipFile(archive) as content:
-            for member in content.infolist():
-                name = Path(member.filename).name
-                if name in LIBRARY_FILES:
-                    (unpacked / name).write_bytes(content.read(member))
-        if folder.exists():  # without its DLL, e.g. removed by a virus scanner; it would block the rename
-            shutil.rmtree(folder)
-        unpacked.rename(folder)  # only a complete folder ever gets the final name
-        archive.unlink()
+        with _download_lock():
+            if not _is_intact(dll, DLL_SHA256):  # otherwise another model process was faster
+                _unpack(_fetch(LIBRARY, folder.with_name(f"{LIBRARY_FOLDER}.zip")), folder)
     return dll
 
 
-def model_path() -> Path:
-    """The model file, downloaded on first use."""
+def model_path(check: bool = False) -> Path:
+    """The model file, downloaded on first use. check: compare it with its checksum and replace it if it is damaged."""
     target = _models_dir() / MODEL_FILE
-    if target.is_file():
-        return target
-    with _download_lock():
-        return target if target.is_file() else _fetch(MODEL, target)
+    with _explained(MODEL):
+        if target.is_file() and not check:
+            return target
+        with _download_lock():
+            if check and target.is_file() and not _is_intact(target, MODEL.sha256):
+                log.warning("Das Parakeet-Modell ist beschädigt und wird neu geladen")
+                target.unlink()
+            return target if target.is_file() else _fetch(MODEL, target)
+
+
+def _is_intact(path: Path, sha256: str) -> bool:
+    if not path.is_file():
+        return False
+    with open(path, "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest() == sha256
+
+
+def _unpack(archive: Path, folder: Path) -> None:
+    unpacked = folder.with_name(f"{folder.name}.partial")
+    shutil.rmtree(unpacked, ignore_errors=True)
+    unpacked.mkdir()
+    with zipfile.ZipFile(archive) as content:
+        for member in content.infolist():
+            name = Path(member.filename).name
+            if name in LIBRARY_FILES:
+                with open(unpacked / name, "wb") as file:
+                    file.write(content.read(member))
+                    file.flush()
+                    os.fsync(file.fileno())  # the final name must never point to a file that a power cut left incomplete
+    if folder.exists():  # damaged, or without its DLL because a virus scanner removed it
+        shutil.rmtree(folder)
+    unpacked.rename(folder)  # only a complete folder ever gets the final name
+    archive.unlink()
+
+
+@contextlib.contextmanager
+def _explained(item: Download) -> Iterator[None]:
+    """Problems with the disk or the connection as a message that says what to do."""
+    try:
+        yield
+    except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
+        raise RuntimeError(
+            f"{item.label} konnte nicht ganz heruntergeladen werden. Internetverbindung prüfen. {RETRY_HINT} ({exc})"
+        ) from exc
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise RuntimeError(
+                f"{item.label} braucht {item.size / 1e9:.1f} GB, dafür ist zu wenig Speicherplatz frei. {RETRY_HINT}"
+            ) from exc
+        raise RuntimeError(
+            f"{item.label} konnte nicht gespeichert werden. Virenscanner und Rechte für den Ordner {_models_dir()} prüfen. "
+            f"{RETRY_HINT} ({exc})"
+        ) from exc
 
 
 @contextlib.contextmanager
@@ -132,19 +174,20 @@ def _fetch(item: Download, target: Path) -> Path:
     """Download to .partial, check it, then rename. An interrupted download continues where it stopped."""
     partial = target.with_name(f"{target.name}.partial")
     log.info("Lade herunter: %s", item.url)
-    try:
-        _receive(item, partial)
-    except (OSError, http.client.HTTPException) as exc:
-        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
-            raise RuntimeError(f"{item.label} braucht {item.size / 1e9:.1f} GB, dafür ist zu wenig Speicherplatz frei.") from exc
-        raise RuntimeError(f"{item.label} konnte nicht heruntergeladen werden. Internetverbindung prüfen. ({exc})") from exc
-    if partial.stat().st_size < item.size:
-        raise RuntimeError(f"{item.label} wurde nicht vollständig heruntergeladen. Der nächste Versuch setzt den Download fort.")
-    with open(partial, "rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
-    if digest != item.sha256:
+    for attempt in range(1, DOWNLOAD_TRIES + 1):
+        try:
+            _receive(item, partial)
+            if partial.stat().st_size >= item.size:
+                break
+            raise ConnectionError("Verbindung abgebrochen")
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
+            if attempt == DOWNLOAD_TRIES:
+                raise
+            log.warning("Download unterbrochen (%s), Versuch %d von %d", exc, attempt + 1, DOWNLOAD_TRIES)
+            time.sleep(RETRY_PAUSE_S)
+    if not _is_intact(partial, item.sha256):
         partial.unlink()
-        raise RuntimeError(f"{item.label} ist beschädigt angekommen (falsche Prüfsumme) und wurde gelöscht. Bitte erneut versuchen.")
+        raise RuntimeError(f"{item.label} ist beschädigt angekommen (falsche Prüfsumme) und wurde gelöscht. {RETRY_HINT}")
     partial.replace(target)
     log.info("Heruntergeladen und geprüft: %s", target.name)
     return target
@@ -190,16 +233,34 @@ def _open_library(path: Path) -> ctypes.CDLL:
 
 
 @contextlib.contextmanager
-def _library_log(path: Path) -> Iterator[None]:
-    """Send what the library prints to stderr into a file: a windowed build has no console to show it."""
+def _library_log() -> Iterator[Callable[[], str]]:
+    """Collect what the library prints to stderr: a windowed build has no console to show it. Gives a function that
+    returns the text so far. The file is only left behind when the process ends in the middle of loading."""
+    path = config.DATA_DIR / f"parakeet-{os.getpid()}.log"
     saved = os.dup(2)
     try:
-        with open(path, "wb") as file:
+        with open(path, "w+b") as file:
             os.dup2(file.fileno(), 2)
-        yield
+            try:
+                yield lambda: path.read_text("utf-8", "replace").strip()
+            finally:
+                os.dup2(saved, 2)
     finally:
-        os.dup2(saved, 2)
         os.close(saved)
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+def _crashed_before() -> bool:
+    """True when an earlier process ended while loading. What the library said last goes into the normal log."""
+    crashed = False
+    for path in config.DATA_DIR.glob("parakeet-*.log"):
+        with contextlib.suppress(OSError):  # still open: another process is loading right now
+            printed = path.read_text("utf-8", "replace").strip()
+            path.unlink()
+            log.warning("Parakeet wurde beim Laden beendet, letzte Ausgabe:\n%s", printed)
+            crashed = True
+    return crashed
 
 
 def _text(raw: bytes | None) -> str:
@@ -216,7 +277,7 @@ class Transcriber:
         self._lock = threading.Lock()
         self._ctx: int | None = None
         self._lib = _open_library(library_path())  # before the large model download, which would be useless without it
-        self._model = model_path()
+        self._model = model_path(check=_crashed_before())
         self._load(device)
 
     def _load(self, device: str) -> None:
@@ -239,25 +300,35 @@ class Transcriber:
                 self._start(gpu=False)
 
     def _start(self, gpu: bool) -> None:
-        """Load the model and run it once: the first run compiles the shaders and shows faults that loading does not."""
+        """Load the model. If that fails because the file is damaged, get it again and try once more."""
         if gpu:
             os.environ.pop(DEVICE_ENV, None)
         else:
             os.environ[DEVICE_ENV] = "cpu"
-        log_file = config.DATA_DIR / "parakeet.log"
-        with _library_log(log_file):
-            self._ctx = self._lib.parakeet_capi_load(str(self._model).encode("utf-8"))
-        printed = log_file.read_text("utf-8", "replace").strip()
-        log.info("Ausgabe von parakeet.cpp beim Laden:\n%s", printed)  # the only place where it names its reasons
-        if not self._ctx:
-            raise RuntimeError(f"Das Parakeet-Modell konnte nicht geladen werden: {_text(self._lib.parakeet_capi_load_error())}")
-        self.device = "vulkan" if GPU_LOG_MARK in printed else "cpu"
         try:
-            self._run(np.zeros(SAMPLE_RATE, dtype=np.float32))
+            self._open_model()
         except RuntimeError:
-            self._lib.parakeet_capi_free(self._ctx)
-            self._ctx = None
-            raise
+            if _is_intact(self._model, MODEL.sha256):
+                raise
+            self._model = model_path(check=True)
+            self._open_model()
+
+    def _open_model(self) -> None:
+        """Load the model and run it once: the first run compiles the shaders and shows faults that loading does not."""
+        with _library_log() as printed:
+            try:
+                self._ctx = self._lib.parakeet_capi_load(str(self._model).encode("utf-8"))
+                if not self._ctx:
+                    reason = _text(self._lib.parakeet_capi_load_error())
+                    raise RuntimeError(f"Das Parakeet-Modell konnte nicht geladen werden: {reason}")
+                self.device = "vulkan" if GPU_LOG_MARK in printed() else "cpu"
+                self._run(np.zeros(SAMPLE_RATE, dtype=np.float32))
+            except RuntimeError:
+                self._lib.parakeet_capi_free(self._ctx)  # accepts NULL
+                self._ctx = None
+                raise
+            finally:
+                log.info("Ausgabe von parakeet.cpp beim Laden:\n%s", printed())  # only here it names its reasons
 
     def transcribe(
         self, audio: np.ndarray, language: str | None, beam_size: int, vocabulary: list[str], strict: bool = False,

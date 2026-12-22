@@ -6,6 +6,7 @@ import pytest
 
 from engine import config, output, server
 from engine.audio import SAMPLE_RATE
+from engine.parakeet import MODEL_NAME as PARAKEET
 from engine.sttproc import SttResult
 
 
@@ -346,3 +347,43 @@ def test_the_model_is_also_unloaded_after_an_error(engine, monkeypatch):
     asyncio.run(scenario())
 
     assert engine.state == "error"  # the error stays visible, only the memory is freed
+
+
+def spoken_with_pauses(seconds: int) -> np.ndarray:
+    """Four seconds of speech, a short pause, and so on."""
+    return np.concatenate([tone(4), silence(1.0)] * (seconds // 5))
+
+
+@pytest.mark.parametrize("model, device, pieces", [
+    ("large-v3-turbo", "cuda", [4.3, 5, 5, 5, 5, 5, 0.7]),
+    ("large-v3-turbo", "cpu", [4.3, 5, 5, 5, 5, 5, 0.7]),
+    (PARAKEET, "vulkan", [24.3, 5.7]),
+    (PARAKEET, "cpu", [14.3, 10.3, 5.4]),
+])
+def test_parakeet_is_not_cut_at_short_pauses_because_it_ends_the_sentence_there(model, device, pieces):
+    dictation = server._new_dictation(False, model, device)
+    dictation.feed(spoken_with_pauses(30))
+    rest = dictation.segmenter.pending(60 * SAMPLE_RATE)[1].size / SAMPLE_RATE
+    cut = [s.samples.size / SAMPLE_RATE for s in dictation.pending] + [rest]
+    assert cut == pytest.approx(pieces, abs=0.11)
+
+
+def test_a_long_dictation_with_parakeet_shows_its_whole_beginning_and_joins_the_pieces(engine):
+    engine.transcriber.model_name, engine.transcriber.device = PARAKEET, "vulkan"
+
+    async def scenario():
+        await engine.start_recording()
+        engine.recorder.push(spoken_with_pauses(15))
+        await wait_for(lambda: any(m["tail"] for m in live_messages(engine)))
+        before = list(engine.transcriber.calls)
+        engine.recorder.push(spoken_with_pauses(15))
+        await wait_for(lambda: any(c["beam"] == 5 for c in engine.transcriber.calls))
+        await engine.stop_recording()
+        return before
+
+    before = asyncio.run(scenario())
+
+    assert all(c["draft"] and c["seconds"] == pytest.approx(15) for c in before)  # no cut, and nothing missing in front
+    finals = [c["seconds"] for c in engine.transcriber.calls if c["beam"] == 5]
+    assert finals == pytest.approx([24.3, 5.7], abs=0.11)
+    assert len(engine.pasted) == 1 and engine.pasted[0].count("eil") == 2
