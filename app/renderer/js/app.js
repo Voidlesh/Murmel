@@ -103,7 +103,7 @@ function renderStatus() {
   const { state: s, detail } = state.engine;
   el.dataset.state = s;
   el.title = detail || '';
-  el.querySelector('span').textContent = s === 'idle' && /CUDA|CPU/.test(detail)
+  el.querySelector('span').textContent = s === 'idle' && /CUDA|VULKAN|CPU/.test(detail)
     ? `Bereit · ${detail.split('·').pop().trim()}` : STATUS_TEXT[s] || s;
 }
 

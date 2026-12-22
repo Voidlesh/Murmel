@@ -20,6 +20,7 @@ from .accounts import AccountStore, AuthError
 from .hotkey import HotkeyController, validate_hotkey
 from .sessions import Segment, Segmenter
 from .store import Store
+from .parakeet import MODEL_NAME as PARAKEET
 from .sttproc import SttService, convert_in_child
 
 log = logging.getLogger(__name__)
@@ -313,10 +314,10 @@ class Engine:
         if old is not None and hasattr(old, "unload"):
             await asyncio.to_thread(old.unload)
         await self._set_state("idle", f"{self.transcriber.model_name} · {self.transcriber.device.upper()}")
-        if self._stt_info()["fallback"]:
+        if service.note or self._stt_info()["fallback"]:
             await self.broadcast({
                 "type": "notice", "warning": True,
-                "text": "Achtung: Die Grafikkarte ist nicht nutzbar. Murmel nutzt das kleine CPU-Modell, "
+                "text": service.note or "Achtung: Die Grafikkarte ist nicht nutzbar. Murmel nutzt das kleine CPU-Modell, "
                         "Transkripte werden ungenauer. NVIDIA-Treiber prüfen.",
             })
 
@@ -970,7 +971,8 @@ class Engine:
         t = self.transcriber
         if not t:
             return {"model": "", "device": "", "fallback": False}
-        fallback = t.device == "cpu" and self.settings.get("device") in ("auto", "cuda")
+        # Parakeet is as accurate on the CPU, only slower; every warning about a fallback is about worse text
+        fallback = t.device == "cpu" and t.model_name != PARAKEET and self.settings.get("device") in ("auto", "cuda")
         return {"model": t.model_name, "device": t.device, "fallback": fallback}
 
     async def api_stt_info(self) -> dict[str, Any]:

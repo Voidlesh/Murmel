@@ -8,6 +8,7 @@ const LANGUAGES = [
 ];
 const MODELS = [
   ['large-v3-turbo', 'Large v3 Turbo – schnell & genau (empfohlen)'],
+  ['parakeet-tdt-0.6b-v3', 'Parakeet v3 – am schnellsten'],
   ['large-v3', 'Large v3 – maximal genau, langsamer'],
   ['medium', 'Medium – ausgewogen'],
   ['small', 'Small – sehr schnell'],
@@ -71,12 +72,12 @@ export function init(el, context) {
       <div class="setting-row"><div><b>Sprache</b><p class="hint-text">Feste Sprache ist schneller und genauer als „Automatisch“.</p></div>
         <select class="select narrow" id="set-lang">${LANGUAGES.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
       <div class="setting-row"><div><b>Mikrofon</b></div><select class="select narrow" id="set-mic"></select></div>
-      <div class="setting-row"><div><b>Sprachmodell</b><p class="hint-text">Wird beim ersten Wechsel einmalig heruntergeladen.</p></div>
+      <div class="setting-row"><div><b>Sprachmodell</b><p class="hint-text">Wird beim ersten Wechsel einmalig heruntergeladen. Parakeet erkennt 25 europäische Sprachen von selbst (Türkisch gehört nicht dazu). Es hört nicht auf Wörterbuch und Fachbegriffe, deine Ersetzungen wirken weiter.</p></div>
         <select class="select narrow" id="set-model">${MODELS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
       <div class="setting-row"><div><b>Sprachmodell entladen</b><p class="hint-text">Gibt Arbeits- und Grafikspeicher frei, wenn du eine Weile nicht diktierst. Beim nächsten Diktat lädt es neu, während du schon sprichst.</p></div>
         <select class="select narrow" id="set-unload">${UNLOAD_OPTIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
-      <div class="setting-row"><div><b>Rechenwerk</b><p class="hint-text">GPU (CUDA) ist um ein Vielfaches schneller.</p></div>
-        <select class="select narrow" id="set-device"><option value="auto">Automatisch</option><option value="cuda">GPU (CUDA)</option><option value="cpu">CPU</option></select></div>
+      <div class="setting-row"><div><b>Rechenwerk</b><p class="hint-text">GPU ist um ein Vielfaches schneller. Whisper nutzt CUDA, Parakeet Vulkan.</p></div>
+        <select class="select narrow" id="set-device"><option value="auto">Automatisch</option><option value="cuda">GPU</option><option value="cpu">CPU</option></select></div>
       <div class="setting-row"><div><b>Genauigkeit</b><p class="hint-text">Höhere Beam-Suche = minimal genauer, etwas langsamer.</p></div>
         <div class="segmented" id="set-beam"><button data-beam="1">Schnell</button><button data-beam="3">Mittel</button><button data-beam="5">Genau</button></div></div>
     </div>
@@ -92,7 +93,8 @@ export function init(el, context) {
       <div class="setting-row"><div><b>Datenordner</b><p class="hint-text">Verlauf, Wörterbuch, Einstellungen und Logs.</p></div>
         <button class="btn" id="set-folder"><span class="ic i-folder-open"></span>Öffnen</button></div>
     </div>
-    <p class="about hint-text">Murmel · lokal mit faster-whisper · <span id="set-engine"></span></p>`;
+    <p class="about hint-text">Murmel · lokal auf deinem PC · <span id="set-engine"></span><br>
+      Whisper läuft mit faster-whisper · Parakeet TDT 0.6b v3 von <a href="https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3" target="_blank">NVIDIA</a> (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank">CC-BY 4.0</a>, als GGUF verkleinert) · läuft mit <a href="https://github.com/mudler/parakeet.cpp" target="_blank">parakeet.cpp</a> (MIT)</p>`;
 
   bind('#set-name', 'change', (e) => ({ user_name: e.target.value.trim() }));
   bind('#set-live', 'change', (e) => ({ dictation_live_text: e.target.checked }));
