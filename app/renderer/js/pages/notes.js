@@ -559,7 +559,7 @@ async function remove() {
 
 // ---- notes autosave ------------------------------------------------------------------
 function queueNotes(id, text) {
-  pendingNotes = { id, text };
+  pendingNotes = { id, text, account: ctx.account?.id }; // session ids repeat between accounts
   clearTimeout(saveTimer);
   saveTimer = setTimeout(flushNotes, SAVE_DELAY_MS);
 }
@@ -567,13 +567,13 @@ function queueNotes(id, text) {
 async function flushNotes() {
   clearTimeout(saveTimer);
   saveTimer = null;
-  if (!pendingNotes) return;
-  const { id, text } = pendingNotes;
+  if (!pendingNotes || pendingNotes.account !== ctx.account?.id) return;
+  const { id, text, account } = pendingNotes;
   pendingNotes = null;
   try {
     await ctx.call('session_update_notes', { id, notes: text });
   } catch (err) {
-    pendingNotes ??= { id, text }; // keep the text, a later edit or flush retries; newer text wins
+    pendingNotes ??= { id, text, account }; // keep the text, a later edit or flush retries; newer text wins
     ctx.toast(err.message, true);
   }
 }

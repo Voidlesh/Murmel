@@ -93,6 +93,15 @@ let openDialogs = 0;
 
 const placeOf = (win) => ({ bounds: win.getNormalBounds(), maximized: win.isMaximized() });
 
+// the remembered bounds; only the size if the monitor they were on is gone
+function restoredBounds(place) {
+  if (!place) return {};
+  const b = place.bounds;
+  const onScreen = screen.getAllDisplays().some(({ workArea: a }) => (
+    b.x < a.x + a.width && b.x + b.width > a.x && b.y < a.y + a.height && b.y + b.height > a.y));
+  return onScreen ? b : { width: b.width, height: b.height };
+}
+
 // The renderer answers through window.murmelIdle() whether closing it now would lose anything.
 // A busy window is asked again later; so is every window while a notes session records.
 function destroyWhenIdle(win, remember) {
@@ -133,7 +142,7 @@ function createMain() {
   const win = new BrowserWindow({
     width: 1400,
     height: 900,
-    ...mainPlace?.bounds,
+    ...restoredBounds(mainPlace),
     minWidth: 1040,
     minHeight: 680,
     frame: false,
@@ -473,7 +482,7 @@ function createSession(id) {
   const win = new BrowserWindow({
     width: 460,
     height: 720,
-    ...sessionPlace?.bounds,
+    ...restoredBounds(sessionPlace),
     minWidth: 380,
     minHeight: 460,
     frame: false,

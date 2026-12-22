@@ -13,6 +13,8 @@ let detail = null;
 let tab = 'transcript';
 let pendingNotes = null; // typed but not yet saved
 let saveTimer = null;
+let accountId = null; // the account that is signed in
+let ownerId = null; // the account of the shown session; session ids repeat between accounts
 
 const app = document.getElementById('session-app');
 app.innerHTML = `
@@ -33,6 +35,8 @@ app.innerHTML = `
 async function load() {
   if (!sessionId) return;
   try {
+    accountId = (await call('auth_status')).account?.id ?? null;
+    ownerId = accountId;
     detail = await call('session_get', { id: sessionId });
     render();
   } catch (err) {
@@ -108,7 +112,7 @@ function renderFoot() {
 async function flushNotes() {
   clearTimeout(saveTimer);
   saveTimer = null;
-  if (pendingNotes === null || !detail) return;
+  if (pendingNotes === null || !detail || accountId !== ownerId) return;
   const notes = pendingNotes;
   pendingNotes = null;
   try {
@@ -162,6 +166,8 @@ app.addEventListener('click', async (e) => {
 });
 
 // ---- engine events --------------------------------------------------------------
+on('account', ({ account }) => { accountId = account?.id ?? null; });
+
 on('session_segment', ({ session_id: id, segment }) => {
   if (!detail || id !== sessionId || detail.segments.some((s) => s.id === segment.id)) return;
   clearLivePreview(segment.speaker);
