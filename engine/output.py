@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from ctypes import wintypes
+from typing import Callable, NamedTuple
 
 import comtypes
 import comtypes.client
@@ -22,6 +23,9 @@ CF_UNICODETEXT = 13
 GMEM_MOVEABLE = 0x0002
 CLIPBOARD_RETRIES = 10
 RESTORE_DELAY_S = 0.6
+PASTE_SETTLE_S = 0.08
+BACKSPACE_GAP_S = 0.005
+READ_BACK_EXTRA = 8
 
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
@@ -37,6 +41,11 @@ kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalLock.restype = wintypes.LPVOID
 kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
 kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+user32.RegisterClipboardFormatW.restype = wintypes.UINT
+user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+# Clipboard formats that keep a text out of the Win+V history and the cloud clipboard (and away from clipboard tools).
+NO_HISTORY_FORMATS = ("ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory",
+                      "CanUploadToCloudClipboard")
 
 
 def foreground_app() -> tuple[str, str]:
@@ -136,6 +145,7 @@ UIA_TEXT_PATTERN_ID = 10014
 UIA_TEXT_PATTERN2_ID = 10024
 TEXT_UNIT_CHARACTER = 0
 ENDPOINT_START = 0
+ENDPOINT_END = 1
 
 
 def caret_rect() -> list[int] | None:
@@ -255,30 +265,147 @@ def get_clipboard_text() -> str | None:
         user32.CloseClipboard()
 
 
-def set_clipboard_text(text: str) -> None:
-    data = ctypes.create_unicode_buffer(text)
+def _global_copy(data) -> int:
     size = ctypes.sizeof(data)
+    handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
+    ptr = kernel32.GlobalLock(handle)
+    ctypes.memmove(ptr, ctypes.addressof(data), size)
+    kernel32.GlobalUnlock(handle)
+    return handle
+
+
+def set_clipboard_text(text: str, history: bool = True) -> None:
+    """history=False: Windows keeps the text out of the Win+V history (live typing pastes many fragments)."""
     if not _open_clipboard():
         raise OSError("Zwischenablage ist gesperrt")
     try:
         user32.EmptyClipboard()
-        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, size)
-        ptr = kernel32.GlobalLock(handle)
-        ctypes.memmove(ptr, data, size)
-        kernel32.GlobalUnlock(handle)
-        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+        if not user32.SetClipboardData(CF_UNICODETEXT, _global_copy(ctypes.create_unicode_buffer(text))):
             raise OSError(f"SetClipboardData fehlgeschlagen ({ctypes.get_last_error()})")
+        if not history:
+            for name in NO_HISTORY_FORMATS:  # a DWORD 0 means "no" for all three
+                user32.SetClipboardData(user32.RegisterClipboardFormatW(name), _global_copy(wintypes.DWORD(0)))
     finally:
         user32.CloseClipboard()
 
 
 def paste_text(text: str, restore_clipboard: bool) -> None:
     previous = get_clipboard_text() if restore_clipboard else None
-    set_clipboard_text(text)
+    send_paste(text)
+    if previous is not None:
+        restore_clipboard_later(previous)
+
+
+def send_paste(text: str, history: bool = True) -> None:
+    """Paste text at the cursor of the focused app. The clipboard keeps the text; the caller restores it."""
+    set_clipboard_text(text, history)
     time.sleep(0.03)
     keyboard.send("ctrl+v")
-    if previous is not None:
-        threading.Timer(RESTORE_DELAY_S, _restore, args=(previous,)).start()
+    time.sleep(PASTE_SETTLE_S)  # the app reads the clipboard asynchronously; the next change must wait for it
+
+
+def _press(key: str, count: int, stop: Callable[[], bool]) -> int:
+    """Press key count times; stop() is asked before every key (Esc must end it at once). Returns how many."""
+    for sent in range(count):
+        if stop():
+            return sent
+        keyboard.send(key)
+        time.sleep(BACKSPACE_GAP_S)  # editors such as Notion drop keys that arrive too fast
+    return count
+
+
+def send_backspaces(count: int, stop: Callable[[], bool] = lambda: False) -> int:
+    return _press("backspace", count, stop)
+
+
+def send_select_back(count: int, stop: Callable[[], bool] = lambda: False) -> int:
+    """Select the count characters before the cursor (Shift+Left), so a paste replaces them in one go."""
+    return _press("shift+left", count, stop)
+
+
+def send_key(key: str) -> None:
+    keyboard.send(key)
+
+
+def restore_clipboard_later(previous: str) -> None:
+    threading.Timer(RESTORE_DELAY_S, _restore, args=(previous,)).start()
+
+
+def foreground_window() -> int:
+    return int(user32.GetForegroundWindow() or 0)
+
+
+class CaretText(NamedTuple):
+    text: str | None  # the characters before the cursor
+    selected: bool  # something is selected: typing would replace it, Backspace would delete it
+
+
+def _with_caret(action: Callable, what: str):
+    """Run action(text_pattern, caret_range) on the focused field; None when the app does not expose its text."""
+    comtypes.CoInitialize()
+    try:
+        core = comtypes.client.GetModule("UIAutomationCore.dll")
+        automation = comtypes.client.CreateObject(UIA_CLSID, interface=core.IUIAutomation)
+        pattern = automation.GetFocusedElement().GetCurrentPattern(UIA_TEXT_PATTERN_ID)
+        if not pattern:
+            return None
+        text_pattern = pattern.QueryInterface(core.IUIAutomationTextPattern)
+        selection = text_pattern.GetSelection()
+        if not selection or not selection.Length:
+            return None
+        return action(text_pattern, selection.GetElement(0), selection.Length)
+    except Exception:  # noqa: BLE001 - an unreadable field is treated as unsafe: nothing is deleted there
+        log.debug("%s nicht möglich", what, exc_info=True)
+        return None
+    finally:
+        comtypes.CoUninitialize()
+
+
+def _back_from_caret(caret, count: int):
+    probe = caret.Clone()
+    probe.MoveEndpointByRange(ENDPOINT_START, caret, ENDPOINT_END)
+    probe.MoveEndpointByUnit(ENDPOINT_START, TEXT_UNIT_CHARACTER, -count)
+    return probe
+
+
+def text_before_caret(count: int) -> CaretText | None:
+    """The last characters before the text cursor of the focused field, or None when the app does not expose them.
+    Reads a few characters more, because some apps count a line break as two."""
+    def read(_pattern, caret, ranges):
+        selected = caret.CompareEndpoints(ENDPOINT_START, caret, ENDPOINT_END) != 0
+        return CaretText(_back_from_caret(caret, count + READ_BACK_EXTRA).GetText(-1), selected or ranges > 1)
+
+    return _with_caret(read, "Text vor der Schreibmarke lesen")
+
+
+SELECTION_TRIES = 5  # Chromium apps apply a selection asynchronously: read it again a few times while it is empty
+SELECTION_WAIT_S = 0.03
+
+
+def select_before_caret(count: int) -> str | None:
+    """Select the count characters before the text cursor in one step (UI Automation) and return what is selected
+    now ("" if the app shows no selection yet), so the caller can check it before replacing it. None when the app
+    does not allow it."""
+    def select(pattern, caret, _ranges):
+        _back_from_caret(caret, count).Select()
+        return _settled_selection(pattern)
+
+    return _with_caret(select, "Markieren vor der Schreibmarke")
+
+
+def _settled_selection(pattern) -> str:
+    for _ in range(SELECTION_TRIES):
+        selection = pattern.GetSelection()
+        text = selection.GetElement(0).GetText(-1) if selection and selection.Length == 1 else ""
+        if text:
+            return text
+        time.sleep(SELECTION_WAIT_S)
+    return ""
+
+
+def selected_text() -> str | None:
+    """The text selected in the focused field, or None when the app does not expose it."""
+    return _with_caret(lambda pattern, _caret, _ranges: _settled_selection(pattern), "Markierung lesen")
 
 
 def _restore(previous: str) -> None:

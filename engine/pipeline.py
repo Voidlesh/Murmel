@@ -31,7 +31,7 @@ def process(
 ) -> PipelineResult:
     style = style or StyleContext()
     tone = settings["style"].get(category, "formal")
-    text = raw.strip()
+    text = textproc.remove_hesitations(raw.strip())  # "..." from dictation cuts, always: "......" is never wanted
     if settings.get("remove_fillers"):
         text = textproc.remove_fillers(text)
     if settings.get("voice_commands"):
