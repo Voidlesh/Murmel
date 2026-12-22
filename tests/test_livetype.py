@@ -114,8 +114,14 @@ def test_words_beyond_a_cut_stay_in_the_field():
 
 def test_without_a_sure_place_nothing_is_appended_rather_than_a_guess():
     typed = "also diese entfernt"
-    target = "Also diese entferntaste halte dann löscht es"
+    target = "Also die Entferntaste halte dann löscht es"
     assert livetype.live_target(typed, target) == typed  # the finished piece or the next pass fixes it
+
+
+def test_a_last_word_cut_off_too_early_is_completed():
+    typed = "also diese entfernt"
+    target = "Also diese entferntaste halte dann löscht es"
+    assert livetype.live_target(typed, target) == "also diese entferntaste halte dann löscht es"
 
 
 def test_repeated_phrases_append_at_the_nearest_place():
@@ -189,3 +195,25 @@ def test_an_app_that_shows_no_selection_yet_gets_shift_left_instead(monkeypatch)
 
     assert edit_field(typer, "y" * 40, keep_clipboard=False)
     assert ("shift+left", 40) in keys and ("paste", "y" * 40) in keys
+
+
+def test_misheard_last_words_do_not_stop_the_live_text():
+    # "Hallo?" differs far back, so only the end may change: without replacing "über die" nothing more would appear
+    typed = "Hallo? Das ist ein Test und danach über die"
+    target = "Hallo, das ist ein Test und danach schreibe ich eine E-Mail"
+    assert livetype.live_target(typed, target) == "Hallo? Das ist ein Test und danach schreibe ich eine E-Mail"
+
+
+def test_misheard_words_stay_when_the_place_to_go_on_is_unclear():
+    typed = "Hallo? Das ist ein Test und danach über die"
+    far = "Hallo, wir reden heute noch einmal ganz in Ruhe darüber und danach schreibe ich eine E-Mail"
+    shorter = "Hallo, das ist ein Test und danach schreibe"
+    assert livetype.live_target(typed, far) == typed
+    assert livetype.live_target(typed, shorter) == typed
+
+
+def test_a_finished_piece_of_30_seconds_may_correct_its_own_words():
+    typed = "Hallo? " + "das ist ein Test " * 26 + "ende"
+    target = "Hallo, " + "das ist ein Test " * 26 + "ende"
+    assert livetype.live_target(typed, target) == typed
+    assert livetype.live_target(typed, target, livetype.PIECE_REWRITE_MAX) == target
