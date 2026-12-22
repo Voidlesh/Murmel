@@ -22,6 +22,7 @@ def test_model_process_answers_and_reports_what_runs():
         assert not service.loaded
         result = service.transcribe(np.zeros(1600, np.float32), "de", 1, ["Murmel"], context="davor")
         assert result.text == "1600|de|Murmel|davor"
+        assert service.transcribe(np.zeros(1600, np.float32), "de", 1, [], draft=True).text == "1600|de|||draft"
         assert service.loaded
         assert (service.model_name, service.device) == ("large-v3-turbo", "cuda")
     finally:

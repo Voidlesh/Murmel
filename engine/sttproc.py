@@ -113,12 +113,13 @@ class SttService:
 
     def transcribe(
         self, audio: np.ndarray, language: str | None, beam_size: int, vocabulary: list[str],
-        strict: bool = False, context: str = "",
+        strict: bool = False, context: str = "", draft: bool = False,
     ) -> SttResult:
         with self._lock:
             self._ensure()
             try:
-                text, lang, ms = self._request("transcribe", (audio, language, beam_size, vocabulary, strict, context))
+                args = (audio, language, beam_size, vocabulary, strict, context, draft)
+                text, lang, ms = self._request("transcribe", args)
             finally:
                 self.last_used = time.monotonic()
             return SttResult(text, lang, ms)

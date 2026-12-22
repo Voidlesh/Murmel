@@ -7,10 +7,12 @@ import site
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
+from . import modelcache
 from .sttproc import MAX_CONTEXT_CHARS, SttResult
 
 log = logging.getLogger(__name__)
@@ -24,6 +26,15 @@ MAX_PROMPT_WORDS = 60
 NO_SPEECH_PROB = 0.6
 LOW_LOGPROB = -1.0
 MAX_COMPRESSION = 2.4  # highly compressible text is a repetition loop
+# Whisper always computes a 30 s window, however short the audio is. A window that fits the audio takes about half the
+# time, but costs accuracy: against reference texts (3188 words) 5.1 % wrong words instead of 4.6 %, and tighter values
+# are clearly worse. So only drafts use it, the live text that the final pass replaces.
+FRAMES_PER_S = 100
+WINDOW_MIN_FRAMES = 15 * FRAMES_PER_S
+WINDOW_MARGIN_FRAMES = 5 * FRAMES_PER_S  # silence after the last word
+WINDOW_MAX_FRAMES = 25 * FRAMES_PER_S  # longer audio saves too little, it gets the full window
+MAX_TOKENS_PER_S = 12  # about twice as fast as anyone speaks; more is a loop
+MAX_TOKENS_BASE = 24
 
 
 def _cuda_roots() -> list[str]:
@@ -44,7 +55,48 @@ def _register_cuda_dlls() -> None:
 
 _register_cuda_dlls()
 
-from faster_whisper import WhisperModel  # noqa: E402  (needs the DLL paths above)
+import ctranslate2  # noqa: E402  (needs the DLL paths above)
+from faster_whisper import WhisperModel  # noqa: E402
+
+
+def fitted_window(features: np.ndarray) -> int:
+    """How many frames of the padded features to compute; all of them for long audio.
+    The padding consists of zeros, real frames never do."""
+    total = features.shape[-1]
+    used = np.flatnonzero(np.any(features != 0, axis=-2))
+    speech = int(used[-1]) + 1 if used.size else 0
+    window = max(WINDOW_MIN_FRAMES, speech + WINDOW_MARGIN_FRAMES)
+    window += window % 2  # the encoder halves the frames
+    return window if window <= min(WINDOW_MAX_FRAMES, total) else total
+
+
+class FittedWhisper(WhisperModel):
+    """Whisper that can compute a window fitting short audio. A doubtful result (a loop, no speech, low confidence) is
+    computed again with the full window, exactly as the library does it."""
+
+    fit = False
+    _full: np.ndarray | None = None  # features of the current window while only a part of them is encoded
+    _window = 0
+
+    def encode(self, features: np.ndarray) -> ctranslate2.StorageView:
+        window = fitted_window(features) if self.fit else features.shape[-1]
+        self._full = features if window < features.shape[-1] else None
+        self._window = window
+        return super().encode(features[..., :window])
+
+    def generate_with_fallback(self, encoder_output, prompt, tokenizer, options):
+        if self._full is None:
+            return super().generate_with_fallback(encoder_output, prompt, tokenizer, options)
+        limit = min(MAX_TOKENS_BASE + MAX_TOKENS_PER_S * self._window // FRAMES_PER_S, self.max_length - len(prompt))
+        quick = super().generate_with_fallback(
+            encoder_output, prompt, tokenizer, replace(options, temperatures=[0.0], max_new_tokens=limit),
+        )
+        result, avg_logprob, _temperature, compression = quick
+        looped = len(result.sequences_ids[0]) >= limit or compression > MAX_COMPRESSION
+        if not looped and avg_logprob >= LOW_LOGPROB and result.no_speech_prob <= NO_SPEECH_PROB:
+            return quick
+        features, self._full = self._full, None
+        return super().generate_with_fallback(super().encode(features), prompt, tokenizer, options)
 
 
 class Transcriber:
@@ -54,10 +106,12 @@ class Transcriber:
         self._lock = threading.Lock()
         self._model = self._load(model_name, device)
 
-    def _load(self, model_name: str, device: str) -> WhisperModel:
+    def _load(self, model_name: str, device: str) -> FittedWhisper:
         if device in ("auto", "cuda"):
             try:
-                model = WhisperModel(model_name, device="cuda", compute_type=CUDA_COMPUTE_TYPE)
+                if not ctranslate2.get_cuda_device_count():  # before a large download that could not be used
+                    raise RuntimeError("Keine nutzbare NVIDIA-Grafikkarte gefunden")
+                model = self._open(model_name, "cuda", CUDA_COMPUTE_TYPE)
                 self.device = "cuda"
                 self._warmup(model)
                 return model
@@ -66,9 +120,23 @@ class Transcriber:
                 if device == "cuda":
                     raise
         self.model_name = model_name if device == "cpu" else CPU_FALLBACK_MODEL
-        model = WhisperModel(self.model_name, device="cpu", compute_type="int8")
+        model = self._open(self.model_name, "cpu", "int8")
         self._warmup(model)
         return model
+
+    @staticmethod
+    def _open(model_name: str, device: str, compute_type: str) -> FittedWhisper:
+        """Load the int8 copy, or the original when there is no copy or it is damaged."""
+        copy = modelcache.prepared_model(model_name)
+        if copy is None:
+            return FittedWhisper(model_name, device=device, compute_type=compute_type)
+        try:
+            return FittedWhisper(str(copy), device=device, compute_type=compute_type)
+        except Exception:  # noqa: BLE001 - only a damaged copy if the original loads
+            log.exception("Modell-Kopie lädt nicht, versuche das Original")
+            model = FittedWhisper(model_name, device=device, compute_type=compute_type)
+            modelcache.discard(model_name)
+            return model
 
     @staticmethod
     def _warmup(model: WhisperModel) -> None:
@@ -77,19 +145,21 @@ class Transcriber:
 
     def transcribe(
         self, audio: np.ndarray, language: str | None, beam_size: int, vocabulary: list[str], strict: bool = False,
-        context: str = "",
+        context: str = "", draft: bool = False,
     ) -> SttResult:
         """strict: drop pieces Whisper itself marks as no speech or as a loop (long recordings with music/silence).
-        context: the text spoken just before this audio, so a dictation cut at a pause reads as one text."""
+        context: the text spoken just before this audio, so a dictation cut at a pause reads as one text.
+        draft: live text that is replaced soon; about twice as fast and slightly less accurate."""
         with self._lock:  # live previews and the final text may run at the same time, the model is not thread-safe
-            return self._transcribe(audio, language, beam_size, vocabulary, strict, context)
+            return self._transcribe(audio, language, beam_size, vocabulary, strict, context, draft)
 
     def _transcribe(
         self, audio: np.ndarray, language: str | None, beam_size: int, vocabulary: list[str], strict: bool = False,
-        context: str = "",
+        context: str = "", draft: bool = False,
     ) -> SttResult:
         started = time.perf_counter()
         prompt = build_prompt(vocabulary, context)
+        self._model.fit = draft and language not in (None, "", "auto")  # recognizing the language needs all 30 s
         segments, info = self._model.transcribe(
             audio,
             language=None if language in (None, "", "auto") else language,
