@@ -71,9 +71,19 @@ function render() {
     targets.fill(0);
     bubble.classList.remove('mic-active');
   }
+  wake();
 }
 
+// The frame loop only runs while the bars have something to do, an idle island costs no CPU or GPU.
 let lastFrame = 0;
+let looping = false;
+function wake() {
+  if (looping) return;
+  looping = true;
+  lastFrame = performance.now() - 1000 / 60; // as if the loop had never paused
+  requestAnimationFrame(frame);
+}
+
 function frame(now) {
   const dt = Math.min(Math.max(now - lastFrame, 1), 100);
   lastFrame = now;
@@ -86,9 +96,14 @@ function frame(now) {
       bars[i].style.setProperty('--bar-audio-scale', value);
     }
   }
+  // done once nothing records and every bar shows its resting value
+  if (engineState !== 'recording' && scales.every((s, i) => targets[i] === 0 && s <= REST_SCALE)) {
+    scales.fill(0);
+    looping = false;
+    return;
+  }
   requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
 
 function showTooltip(html, sticky = false, rich = false) {
   tooltip.innerHTML = html;
@@ -187,6 +202,7 @@ function mirrorBands(bands, overall) {
   }
 }
 on('level', (msg) => {
+  if (engineState !== 'recording') return; // a late level would keep the bars up and the loop running
   mirrorBands(msg.bands, msg.value);
   bubble.classList.toggle('mic-active', msg.value > MIC_ACTIVE_LEVEL);
 });
@@ -269,6 +285,43 @@ notesBtn.addEventListener('click', async () => {
   }
 });
 renderNotes();
+
+// ---- the running session: standby protection and warnings ------------------------------------
+// Lives here because the island window always exists, the main window does not.
+// Only the running session decides; status updates of other sessions (rename, re-run) must not release it.
+let recordingId = null;
+let warnings = {};
+
+function setRecording(id) {
+  if (id !== recordingId) {
+    recordingId = id;
+    warnings = {};
+    window.murmel.setSessionWarnings(null);
+  }
+  window.murmel.setSessionPower(recordingId !== null);
+}
+
+async function syncRecording() {
+  try {
+    const { account } = await call('auth_status');
+    if (!account) { setRecording(null); return; }
+    const sessions = await call('session_list', { limit: 5 });
+    setRecording(sessions.find((s) => s.status === 'recording')?.id ?? null);
+  } catch { /* the next status message corrects it */ }
+}
+
+on('session_status', ({ session }) => {
+  if (session.status === 'recording') setRecording(session.id);
+  else if (session.id === recordingId) setRecording(null);
+});
+on('session_warning', (msg) => {
+  if (msg.session_id !== recordingId) return;
+  if (msg.kind === 'clear') delete warnings[msg.clears];
+  else warnings[msg.kind] = msg.text;
+  window.murmel.setSessionWarnings({ id: recordingId, warnings });
+});
+on('account', (msg) => { if (!msg.account) setRecording(null); else syncRecording(); });
+on('connection', (up) => { if (up) syncRecording(); });
 
 // ---- docking: drag the pill to the bottom, top, left or right edge ---------------------------------
 const dragLayer = document.getElementById('drag-layer');

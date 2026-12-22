@@ -73,6 +73,11 @@ async function select(id) {
   selectedId = id;
   detail = id == null ? null : await ctx.call('session_get', { id });
   query = '';
+  if (detail?.status === 'recording') {
+    // warnings raised before this window existed were collected by the island
+    const raised = await window.murmel.getSessionWarnings();
+    if (raised?.id === id) live.warnings = { ...raised.warnings, ...live.warnings };
+  }
   renderAll();
 }
 
@@ -568,8 +573,23 @@ async function flushNotes() {
   try {
     await ctx.call('session_update_notes', { id, notes: text });
   } catch (err) {
+    pendingNotes ??= { id, text }; // keep the text, a later edit or flush retries; newer text wins
     ctx.toast(err.message, true);
   }
+}
+
+/** Retries what is not stored yet; true while the engine still has not confirmed all of it. */
+export function unsaved() {
+  let open = pendingNotes !== null;
+  if (open) flushNotes();
+  // a window without focus gets no focusout, so a typed title is committed here
+  const title = root?.querySelector('#n-title');
+  const typed = title?.textContent.trim();
+  if (detail && typed && typed !== (detail.title || 'Sitzung')) {
+    onDetailBlur({ target: title });
+    open = true;
+  }
+  return open;
 }
 
 // ---- helpers --------------------------------------------------------------------------

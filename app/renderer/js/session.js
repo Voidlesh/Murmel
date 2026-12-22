@@ -1,5 +1,5 @@
 // Floating session window: live transcript, own notes and summary for one recording, plus a stop button.
-import { call, on } from './api.js';
+import { call, on, pendingCalls } from './api.js';
 import { escapeHtml } from './format.js';
 import { clearLivePreview, clock, livePreviewHtml, resetLivePreview, setLivePreview, transcriptHtml } from './transcript.js';
 
@@ -115,7 +115,7 @@ async function flushNotes() {
     await call('session_update_notes', { id: sessionId, notes });
     detail = { ...detail, notes };
   } catch (err) {
-    pendingNotes = notes; // keep the text, a later edit or flush retries
+    pendingNotes ??= notes; // keep the text, a later edit or flush retries; newer text wins
     app.querySelector('#sw-meta').textContent = `Notizen nicht gespeichert: ${err.message}`;
   }
 }
@@ -127,6 +127,13 @@ app.addEventListener('input', (e) => {
   saveTimer = setTimeout(flushNotes, SAVE_DELAY_MS);
 });
 window.addEventListener('blur', flushNotes);
+
+// main.js asks before it destroys the hidden window: nothing may be on its way or unsaved
+window.murmelIdle = () => {
+  const idle = pendingNotes === null && pendingCalls() === 0;
+  if (!idle) flushNotes(); // retries a failed save
+  return { idle };
+};
 
 // ---- interaction ---------------------------------------------------------------
 app.addEventListener('click', async (e) => {

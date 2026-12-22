@@ -1,4 +1,4 @@
-import { call, on } from './api.js';
+import { call, on, pendingCalls } from './api.js';
 import { escapeHtml } from './format.js';
 import { showAuth, hideAuth, initials } from './auth.js';
 import * as home from './pages/home.js';
@@ -212,23 +212,19 @@ function wireChrome() {
   if (readPref(SIDEBAR_KEY, '0') === '1') document.body.classList.add('sidebar-collapsed');
 }
 
-// ---- keep Windows awake while a session records ----------------------------------
-// Only the running session decides; status updates of other sessions (rename, re-run) must not release it.
-let recordingId = null;
-function trackRecording(session) {
-  if (session.status === 'recording') recordingId = session.id;
-  else if (session.id === recordingId) recordingId = null;
-  window.murmel.setSessionPower?.(recordingId !== null);
-}
-
-async function syncRecordingAfterReconnect() {
-  if (!state.account) { recordingId = null; window.murmel.setSessionPower?.(false); return; }
-  try {
-    const sessions = await call('session_list', { limit: 5 });
-    recordingId = sessions.find((s) => s.status === 'recording')?.id ?? null;
-    window.murmel.setSessionPower?.(recordingId !== null);
-  } catch { /* the next status message corrects it */ }
-}
+// ---- may main.js destroy the hidden window? -------------------------------------
+// Only if nothing would be lost: no request on its way, no dialog, editor, playback or unsent input.
+window.murmelIdle = () => {
+  document.activeElement?.blur(); // fires the change event of a focused field, which saves it
+  const busy = pendingCalls() > 0
+    || !document.getElementById('modal').hidden
+    || document.querySelector('.h-row.editing') !== null
+    || !document.getElementById('player').paused
+    || notes.unsaved()
+    || [...document.querySelectorAll('#st-app-input, #st-try, #au-name, #au-pw, #au-login[name="email"]')]
+      .some((el) => el.value !== '');
+  return { idle: !busy, page: state.page };
+};
 
 function boot() {
   wireChrome();
@@ -242,7 +238,6 @@ function boot() {
     renderOnboarding();
   });
   on('session_status', (msg) => {
-    trackRecording(msg.session);
     Object.values(PAGES).forEach((p) => p.onSessionStatus?.(msg.session, ctx));
   });
   ['session_levels', 'session_warning', 'session_finishing', 'session_progress'].forEach((type) => {
@@ -259,7 +254,6 @@ function boot() {
     if (!up) { state.engine = { state: 'loading', detail: 'Engine nicht verbunden' }; renderStatus(); return; }
     state.settings = null;
     try { await checkAuth(); } catch (err) { toast(err.message, true); }
-    syncRecordingAfterReconnect();
   });
 }
 

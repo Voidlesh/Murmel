@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('murmel', {
   showIslandMenu: () => ipcRenderer.send('overlay:menu'),
   onOverlayAction: (cb) => ipcRenderer.on('overlay:action', (_e, name) => cb(name)),
   setSessionPower: (on) => ipcRenderer.invoke('session:power', Boolean(on)),
+  setSessionWarnings: (warnings) => ipcRenderer.send('session:set-warnings', warnings),
+  getSessionWarnings: () => ipcRenderer.invoke('session:get-warnings'),
   saveTextFile: (defaultName, content, extension) => ipcRenderer.invoke('file:save-text', { defaultName, content, extension }),
   pickAudioFile: () => ipcRenderer.invoke('file:pick-audio'),
   revealFile: (filePath) => ipcRenderer.invoke('file:reveal', String(filePath)),

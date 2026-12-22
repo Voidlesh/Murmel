@@ -22,6 +22,9 @@ const ISLAND_HIDE_OPTIONS = [
 ];
 
 let mainWindow = null;
+let mainPage = null; // page to open when the window is created or has finished loading
+let mainPlace = null; // size and position of the destroyed window, so it comes back where it was
+let launchQueryUsed = false;
 let overlayWindow = null;
 let tray = null;
 let engineProc = null;
@@ -84,31 +87,88 @@ async function startEngine() {
   });
 }
 
+// ---- closed (hidden) windows are destroyed after a while, so they cost no memory ----
+const WINDOW_KEEP_MS = 5 * 60 * 1000;
+let openDialogs = 0;
+
+const placeOf = (win) => ({ bounds: win.getNormalBounds(), maximized: win.isMaximized() });
+
+// The renderer answers through window.murmelIdle() whether closing it now would lose anything.
+// A busy window is asked again later; so is every window while a notes session records.
+function destroyWhenIdle(win, remember) {
+  let timer = null;
+  let round = 0; // a show or a new hide makes an answer that is still on its way obsolete
+  const cancel = () => { round += 1; clearTimeout(timer); };
+  const schedule = () => { cancel(); timer = setTimeout(check, WINDOW_KEEP_MS); };
+  const hidden = () => !win.isDestroyed() && !win.isVisible();
+  async function check() {
+    if (!hidden()) return;
+    const mine = round;
+    const blocked = () => powerBlockId !== null || openDialogs > 0;
+    const answer = blocked() ? null : await win.webContents.executeJavaScript('window.murmelIdle?.()').catch(() => null);
+    if (mine !== round || !hidden()) return;
+    if (!answer?.idle || blocked()) { schedule(); return; }
+    remember(answer, placeOf(win));
+    win.destroy();
+  }
+  win.on('hide', schedule);
+  win.on('show', cancel);
+  win.on('closed', cancel);
+}
+
+// --page=insights --tab=voice --theme=light open the first window at a specific view
+function launchQuery() {
+  const query = {};
+  if (launchQueryUsed) return query;
+  launchQueryUsed = true;
+  for (const key of ['page', 'tab', 'theme']) {
+    const arg = process.argv.find((a) => a.startsWith(`--${key}=`));
+    if (arg) query[key] = arg.slice(key.length + 3);
+  }
+  return query;
+}
+
+// only created when it is needed: a start with --hidden has no main window at all
 function createMain() {
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: 1400,
     height: 900,
+    ...mainPlace?.bounds,
     minWidth: 1040,
     minHeight: 680,
     frame: false,
     backgroundColor: '#161616',
     icon: ICON_PATH,
-    show: !process.argv.includes('--hidden'),
+    show: false,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true },
   });
-  // --page=insights --tab=voice --theme=light open the window at a specific view
-  const query = {};
-  for (const key of ['page', 'tab', 'theme']) {
-    const arg = process.argv.find((a) => a.startsWith(`--${key}=`));
-    if (arg) query[key] = arg.slice(key.length + 3);
-  }
-  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'), { query });
-  mainWindow.on('close', (e) => {
-    if (!quitting) { e.preventDefault(); mainWindow.hide(); }
+  mainWindow = win;
+  const query = launchQuery();
+  if (mainPage) query.page = mainPage;
+  mainPage = null;
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'), { query });
+  win.webContents.on('did-finish-load', () => {
+    if (mainPage) win.webContents.send('app:navigate', mainPage);
+    mainPage = null;
   });
-  mainWindow.on('maximize', () => mainWindow.webContents.send('window:maximized', true));
-  mainWindow.on('unmaximize', () => mainWindow.webContents.send('window:maximized', false));
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+  win.on('close', (e) => {
+    if (!quitting) { e.preventDefault(); win.hide(); }
+  });
+  win.on('closed', () => { mainWindow = null; });
+  win.on('maximize', () => win.webContents.send('window:maximized', true));
+  win.on('unmaximize', () => win.webContents.send('window:maximized', false));
+  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+  destroyWhenIdle(win, (answer, place) => { mainPage = answer.page; mainPlace = place; });
+  return win;
+}
+
+// a new window is shown once it has painted, so there is no white flash
+function showWhenReady(win, maximized) {
+  win.once('ready-to-show', () => {
+    if (maximized) win.maximize();
+    win.show();
+    win.focus();
+  });
 }
 
 const dockFile = () => path.join(app.getPath('userData'), 'overlay.json');
@@ -259,7 +319,7 @@ function createTray() {
   tray = new Tray(nativeImage.createFromPath(ICON_PATH).resize({ width: 16, height: 16 }));
   tray.setToolTip('Murmel');
   refreshTrayMenu();
-  tray.on('click', showMain);
+  tray.on('click', () => showMain());
 }
 
 // ---- island visibility: hide for a while or until it is shown again ----
@@ -293,8 +353,11 @@ function setDock(target) {
 const overlayAction = (name) => overlayWindow?.webContents.send('overlay:action', name);
 
 function openMain(page) {
+  if (!app.isReady()) return;
+  // a window that does not exist or is still loading gets the page once it can take it
+  if (!mainWindow || mainWindow.webContents.isLoading()) mainPage = page;
+  else mainWindow.webContents.send('app:navigate', page);
   showMain();
-  mainWindow?.webContents.send('app:navigate', page);
 }
 
 // menu entries shared by the island's right-click menu and the tray menu
@@ -322,13 +385,13 @@ function islandContextMenu() {
     ...islandMenuItems(),
     { type: 'separator' },
     { label: 'Einstellungen öffnen', click: () => openMain('settings') },
-    { label: 'Murmel öffnen', click: showMain },
+    { label: 'Murmel öffnen', click: () => showMain() },
   ]);
 }
 
 function trayMenuTemplate() {
   return [
-    { label: 'Murmel öffnen', click: showMain },
+    { label: 'Murmel öffnen', click: () => showMain() },
     { label: 'Einstellungen', click: () => openMain('settings') },
     { type: 'separator' },
     ...islandMenuItems(),
@@ -403,25 +466,43 @@ function runCommands(argv) {
 }
 
 let sessionWindow = null;
+let sessionPlace = null;
+let sessionPending = null; // session to switch to once the window has loaded
+
+function createSession(id) {
+  const win = new BrowserWindow({
+    width: 460,
+    height: 720,
+    ...sessionPlace?.bounds,
+    minWidth: 380,
+    minHeight: 460,
+    frame: false,
+    backgroundColor: '#161616',
+    icon: ICON_PATH,
+    show: false,
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true },
+  });
+  sessionWindow = win;
+  sessionPending = null;
+  win.loadFile(path.join(__dirname, 'renderer', 'session.html'), { query: { session: String(id) } });
+  win.webContents.on('did-finish-load', () => {
+    if (sessionPending !== null) win.webContents.send('session:open', sessionPending);
+    sessionPending = null;
+  });
+  win.on('close', (e) => {
+    if (!quitting) { e.preventDefault(); win.hide(); }
+  });
+  win.on('closed', () => { sessionWindow = null; });
+  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+  destroyWhenIdle(win, (_answer, place) => { sessionPlace = place; });
+}
 
 function showSession(id) {
   if (!sessionWindow) {
-    sessionWindow = new BrowserWindow({
-      width: 460,
-      height: 720,
-      minWidth: 380,
-      minHeight: 460,
-      frame: false,
-      backgroundColor: '#161616',
-      icon: ICON_PATH,
-      show: false,
-      webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true },
-    });
-    sessionWindow.loadFile(path.join(__dirname, 'renderer', 'session.html'), { query: { session: String(id) } });
-    sessionWindow.on('close', (e) => {
-      if (!quitting) { e.preventDefault(); sessionWindow.hide(); }
-    });
-    sessionWindow.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+    createSession(id);
+    if (sessionPlace?.maximized) sessionWindow.maximize();
+  } else if (sessionWindow.webContents.isLoading()) {
+    sessionPending = id;
   } else {
     sessionWindow.webContents.send('session:open', id);
   }
@@ -431,11 +512,18 @@ function showSession(id) {
 }
 
 function showMain() {
-  if (!mainWindow) return;
+  if (!app.isReady()) return; // start() creates the window itself
+  if (!mainWindow) {
+    showWhenReady(createMain(), mainPlace?.maximized);
+    return;
+  }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
 }
+
+// the warnings of the running session, so a main window created later can still show them
+let sessionWarnings = null;
 
 // a running session keeps Windows awake: an online lecture can run an hour without any input
 let powerBlockId = null;
@@ -445,34 +533,42 @@ function setSessionPowerBlock(on) {
   return powerBlockId !== null;
 }
 
+// while a dialog is open its window must stay
+async function withDialog(open) {
+  openDialogs += 1;
+  try { return await open(); } finally { openDialogs -= 1; }
+}
+
 async function saveTextFile(_e, { defaultName, content, extension }) {
   const filters = extension === 'md'
     ? [{ name: 'Markdown', extensions: ['md'] }]
     : [{ name: 'Text', extensions: ['txt'] }];
-  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+  const { canceled, filePath } = await withDialog(() => dialog.showSaveDialog(mainWindow, {
     title: 'Transkript speichern',
     defaultPath: path.join(app.getPath('documents'), String(defaultName || `Transkript.${extension}`)),
     filters,
-  });
+  }));
   if (canceled || !filePath) return null;
   await fs.promises.writeFile(filePath, String(content), 'utf8');
   return filePath;
 }
 
 async function pickAudioFile() {
-  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+  const { canceled, filePaths } = await withDialog(() => dialog.showOpenDialog(mainWindow, {
     title: 'Aufnahme importieren',
     properties: ['openFile'],
     filters: [
       { name: 'Audio und Video', extensions: ['wav', 'mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'mkv', 'mp4', 'mov', 'webm'] },
       { name: 'Alle Dateien', extensions: ['*'] },
     ],
-  });
+  }));
   return canceled ? null : filePaths[0] || null;
 }
 
 function registerIpc() {
   ipcMain.handle('session:power', (_e, on) => setSessionPowerBlock(Boolean(on)));
+  ipcMain.on('session:set-warnings', (_e, warnings) => { sessionWarnings = warnings; });
+  ipcMain.handle('session:get-warnings', () => sessionWarnings);
   ipcMain.handle('file:save-text', saveTextFile);
   ipcMain.handle('file:pick-audio', pickAudioFile);
   ipcMain.handle('file:reveal', (_e, filePath) => shell.showItemInFolder(String(filePath)));
@@ -480,7 +576,7 @@ function registerIpc() {
   ipcMain.on('window:minimize', () => mainWindow?.minimize());
   ipcMain.on('window:maximize', () => (mainWindow?.isMaximized() ? mainWindow.unmaximize() : mainWindow?.maximize()));
   ipcMain.on('window:close', () => mainWindow?.hide());
-  ipcMain.on('app:show', showMain);
+  ipcMain.on('app:show', () => showMain());
   ipcMain.on('session:show', (_e, id) => showSession(Number(id)));
   ipcMain.on('session:close', () => sessionWindow?.hide());
   ipcMain.on('app:quit', () => { quitting = true; app.quit(); });
@@ -514,7 +610,8 @@ async function start() {
   app.setAppUserModelId('dev.murmel.app');
   registerIpc();
   await startEngine();
-  createMain();
+  // a second start may already have created the window while the engine was being looked for
+  if (!mainWindow && !process.argv.includes('--hidden')) showWhenReady(createMain());
   createOverlay();
   createTray();
   setJumpList();

@@ -41,6 +41,9 @@ function connect() {
   ws.onerror = () => ws.close();
 }
 
+/** Requests that are still waiting for the engine's answer. */
+export const pendingCalls = () => pending.size;
+
 /** @param {string} type @param {(msg: any) => void} cb */
 export function on(type, cb) {
   listeners.set(type, [...(listeners.get(type) || []), cb]);
