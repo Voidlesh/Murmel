@@ -217,3 +217,49 @@ def test_a_finished_piece_of_30_seconds_may_correct_its_own_words():
     target = "Hallo, " + "das ist ein Test " * 26 + "ende"
     assert livetype.live_target(typed, target) == typed
     assert livetype.live_target(typed, target, livetype.PIECE_REWRITE_MAX) == target
+
+
+def test_misheard_words_of_normal_length_do_not_stop_the_live_text_either():
+    typed = "Hallo? Ich brauche dafür bestimmte Unterlagen"
+    target = "Hallo, ich brauche dafür bestimmt Unterlagen von der Bank und"
+    assert livetype.live_target(typed, target) == "Hallo? Ich brauche dafür bestimmt Unterlagen von der Bank und"
+
+
+def test_line_breaks_stay_when_the_text_goes_on():
+    typed = "Hallo? Das ist der erste Punkt.\nUnd die"
+    target = "Hallo, das ist der erste Punkt.\nUnter dem Dach\n\nist es warm"
+    assert livetype.live_target(typed, target) == "Hallo? Das ist der erste Punkt.\nUnter dem Dach\n\nist es warm"
+
+
+def test_words_beyond_a_cut_stay_when_the_piece_corrects_its_last_word():
+    typed = "Heute war ich bei Oma und dann haben wir gelacht"
+    target = "Heute war ich bei Omar"
+    assert livetype.live_target(typed, target, livetype.PIECE_REWRITE_MAX) == "Heute war ich bei Omar und dann haben wir gelacht"
+
+
+def test_an_emoji_of_several_characters_is_never_deleted_by_counting(monkeypatch):
+    keys = []
+    _replace_setup(monkeypatch, "\u2764\ufe0f", keys)
+    monkeypatch.setattr(output, "text_before_caret", lambda n: CaretText("Mama: \u2764\ufe0f", False))
+    typer = LiveTyper(window=1, typed="\u2764\ufe0f")
+
+    assert edit_field(typer, "Herz", keep_clipboard=False)
+    assert keys == [("select", 2), ("paste", "Herz")]
+
+
+def test_switching_windows_while_selecting_sends_no_further_key(monkeypatch):
+    keys, window = [], [1]
+    _replace_setup(monkeypatch, None, keys)
+    monkeypatch.setattr(output, "foreground_window", lambda: window[0])
+
+    def select_back(count, stop):
+        window[0] = 2
+        assert stop()
+        return 1
+
+    monkeypatch.setattr(output, "send_select_back", select_back)
+    monkeypatch.setattr(output, "selected_text", lambda: "x" * 40)
+    typer = LiveTyper(window=1, typed="x" * 40)
+
+    assert not edit_field(typer, "y" * 40, keep_clipboard=False)
+    assert typer.broken == livetype.BROKEN_WINDOW and not [k for k in keys if k[0] in ("key", "paste")]

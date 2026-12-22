@@ -195,6 +195,21 @@ def test_a_field_that_cannot_be_read_back_gets_the_preview_instead(engine, field
     assert engine.pasted == ["Teil1."]
 
 
+def test_text_selected_at_the_start_is_kept_until_the_release(engine, field):
+    field.selected = True  # the first words would replace it, and Esc could not bring it back
+
+    async def scenario():
+        await engine.start_recording()
+        engine.recorder.push(np.concatenate([tone(4), silence(1.0)]))
+        await wait_for(lambda: any(m["text"] for m in live_messages(engine)))
+        assert field.pastes == [] and field.text == "Lieber Max, "
+        await engine.stop_recording()
+
+    asyncio.run(scenario())
+
+    assert field.pastes == [] and engine.pasted == ["Teil1."]
+
+
 def test_a_field_that_stops_answering_is_not_deleted_into(engine, field):
     def go_unreadable():
         field.readable = False  # e.g. another field in the same window without UI Automation

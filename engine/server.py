@@ -479,11 +479,10 @@ class Engine:
         typer = d.typer
         if d.stopping or typer is None or typer.broken:
             return
-        if not typer.checked:
-            typer.checked = True
-            if not livetype.field_ready():
-                d.typer, d.live = None, True
-                return
+        if not typer.typed and not livetype.field_ready():
+            livetype.release(typer)  # words already taken back again went through the clipboard
+            d.typer, d.live = None, True
+            return
         if not d.typing_text and not typer.typed:
             return
         # Without any text left (the piece was only noise), provisional words already typed are taken back.

@@ -7,6 +7,8 @@ cursor, a selection or another field never costs the user their own text."""
 from __future__ import annotations
 
 import logging
+import re
+import unicodedata
 from dataclasses import dataclass
 
 from . import output
@@ -48,8 +50,9 @@ def grow_tail(shown: str, hypothesis: str) -> str:
 LIVE_REWRITE_MAX = 15  # characters: while speaking, only about the last word may be deleted and typed again
 PIECE_REWRITE_MAX = 600  # characters: a finished piece (at most 30 s of speech) may correct its own words at once
 ANCHOR_WORDS = 2  # the last typed words that must be found again in the new text to append after them
-MISHEARD_MAX = 3  # so many typed words at the end may be misheard and are replaced to go on
-MISHEARD_SHIFT = 3  # words: the place to go on from must then lie about where the typed text ends
+MISHEARD_MAX = 5  # so many typed words at the end may be misheard and are replaced to go on
+MISHEARD_REWRITE_MAX = 60  # characters: and so much text at most
+ANCHOR_SHIFT = 3  # words: a place found without the very last words must lie about where it is expected
 
 
 def _norm(word: str) -> str:
@@ -61,51 +64,57 @@ def live_target(typed: str, target: str, rewrite_max: int = LIVE_REWRITE_MAX) ->
     back (a recognition pass changed an early word, a piece was cut) would delete a long stretch the user is reading:
     it waits for the release, and only the new words are appended after the text that is already there. Misheard words
     at the very end are replaced on the way: otherwise the text would stand still until the piece is finished."""
-    target = _keep_words_beyond(typed, target)
+    target = _keep_words_beyond(typed, target, finished_piece=rewrite_max > LIVE_REWRITE_MAX)
     delete, _add = plan_edit(typed, target)
     if not typed or delete <= rewrite_max:
         return target
     typed_words, target_words = typed.split(), target.split()
-    new = _words_after(typed_words, target_words)
-    if new is not None:
-        return f"{typed} {' '.join(new)}" if new else typed
+    place = _place_after(typed_words, target_words)
+    if place is not None:
+        return typed + _after_words(target, place)
     for misheard in range(1, min(MISHEARD_MAX, len(typed_words) - ANCHOR_WORDS) + 1):
         kept = typed.rsplit(None, misheard)[0]
-        if len(typed) - len(kept) > LIVE_REWRITE_MAX:
+        if len(typed) - len(kept) > MISHEARD_REWRITE_MAX:
             break
-        new = _words_after(typed_words[:-misheard], target_words, MISHEARD_SHIFT)
-        if new is not None and len(new) >= misheard:
-            return f"{kept} {' '.join(new)}"
+        place = _place_after(typed_words[:-misheard], target_words, ANCHOR_SHIFT)
+        if place is not None and len(target_words) - place >= misheard:
+            return kept + _after_words(target, place)
     return typed
 
 
-def _keep_words_beyond(typed: str, target: str) -> str:
+def _keep_words_beyond(typed: str, target: str, finished_piece: bool) -> str:
     """A piece was just cut: its finished text ends earlier than the provisional words already in the field. Those
-    words stay (the next pass brings them back anyway) instead of vanishing and reappearing a moment later."""
+    words stay (the next pass brings them back anyway) instead of vanishing and reappearing a moment later. The last
+    words of a finished piece may be new spellings: then the place is found by the words before them."""
     typed_words, target_words = typed.split(), target.split()
     if not target_words or len(typed_words) <= len(target_words):
         return target
-    anchor = [_norm(w) for w in target_words[-ANCHOR_WORDS:]]
-    size = len(anchor)
-    normed = [_norm(w) for w in typed_words]
-    hits = [i for i in range(size, len(typed_words)) if normed[i - size:i] == anchor]
-    if not hits:
-        return target
-    end = min(hits, key=lambda i: abs(i - len(target_words)))
-    return f"{target} {' '.join(typed_words[end:])}"
+    corrected_max = min(ANCHOR_WORDS, max(0, len(target_words) - ANCHOR_WORDS)) if finished_piece else 0
+    for corrected in range(corrected_max + 1):
+        known = target_words[:len(target_words) - corrected]
+        place = _place_after(known, typed_words, ANCHOR_SHIFT if corrected else None)
+        if place is not None:
+            return target + _after_words(typed, min(place + corrected, len(typed_words)))
+    return target
 
 
-def _words_after(typed: list[str], target: list[str], max_shift: int | None = None) -> list[str] | None:
-    """The target words after the place where the last typed words appear (nearest to the same position). None without
-    that place (or when it is further away than max_shift words): a guess could repeat or skip a word."""
-    size = min(ANCHOR_WORDS, len(typed))
-    anchor = [_norm(w) for w in typed[-size:]]
-    normed = [_norm(w) for w in target]
-    hits = [i for i in range(size, len(target) + 1) if normed[i - size:i] == anchor]
-    if not hits:
+def _place_after(words: list[str], text: list[str], max_shift: int | None = None) -> int | None:
+    """How many words of text belong to words: up to where the last of them appear again (nearest to the same
+    position). None without that place, or when it is more than max_shift words away: a guess could repeat or skip."""
+    size = min(ANCHOR_WORDS, len(words))
+    anchor = [_norm(w) for w in words[-size:]]
+    normed = [_norm(w) for w in text]
+    hits = [i for i in range(size, len(text) + 1) if normed[i - size:i] == anchor]
+    place = min(hits, key=lambda i: abs(i - len(words)), default=None)
+    if place is not None and max_shift is not None and abs(place - len(words)) > max_shift:
         return None
-    place = min(hits, key=lambda i: abs(i - len(typed)))
-    return None if max_shift is not None and abs(place - len(typed)) > max_shift else target[place:]
+    return place
+
+
+def _after_words(text: str, count: int) -> str:
+    """The rest of text after its first count words, with the line breaks and spaces in front of it."""
+    ends = [m.end() for m in re.finditer(r"\S+", text)]
+    return text[ends[count - 1]:] if count else text
 
 
 def while_speaking(text: str) -> str:
@@ -128,11 +137,12 @@ def tail_matches(caret: output.CaretText | None, expected: str) -> bool:
 
 
 def field_ready() -> bool:
-    """A text field Murmel can read back; only those are typed into live."""
+    """A text field Murmel can read back, with nothing selected; only those are typed into live. Selected text is
+    replaced on release, not by the first words: until then Esc still keeps it."""
     if not output.focused_text_input():
         return False
     caret = output.text_before_caret(0)
-    return caret is not None and caret.text is not None
+    return caret is not None and caret.text is not None and not caret.selected
 
 
 @dataclass
@@ -144,7 +154,6 @@ class LiveTyper:
     typed: str = ""
     broken: str = ""
     aborted: bool = False
-    checked: bool = False  # the focused control was checked for a readable text field
     clipboard: str | None = None
     clipboard_saved: bool = False
     released: bool = False
@@ -172,19 +181,32 @@ def edit_field(typer: LiveTyper, target: str, keep_clipboard: bool) -> bool:
     return not typer.aborted and not typer.broken
 
 
+def _one_key_each(text: str) -> bool:
+    """Does Backspace delete exactly one of these characters each time? Apps delete an emoji made of several
+    characters at once; counting them would delete the user's own text in front of it."""
+    return not any(ord(c) > 0xFFFF or unicodedata.category(c) in ("Mn", "Me", "Cf") for c in text)
+
+
 def _send(typer: LiveTyper, delete: int, add: str, keep_clipboard: bool) -> None:
     if not typer.clipboard_saved:
         typer.clipboard = output.get_clipboard_text() if keep_clipboard else None
         typer.clipboard_saved = True
-    if delete > LIVE_REWRITE_MAX:
+    if delete > LIVE_REWRITE_MAX or not _one_key_each(typer.typed[len(typer.typed) - delete:]):
         _replace(typer, delete, add)
         return
-    deleted = output.send_backspaces(delete, lambda: typer.aborted)
+    deleted = output.send_backspaces(delete, lambda: _must_stop(typer))
     typer.typed = typer.typed[: len(typer.typed) - deleted]
+    if deleted < delete and not typer.aborted:
+        typer.broken = BROKEN_WINDOW
     if deleted < delete or not add or typer.aborted:
         return
     output.send_paste(add, history=False)  # the fragments stay out of the Win+V history
     typer.typed += add
+
+
+def _must_stop(typer: LiveTyper) -> bool:
+    """Asked before every single key: after Esc or in another window none may go out."""
+    return typer.aborted or output.foreground_window() != typer.window
 
 
 def _replace(typer: LiveTyper, delete: int, add: str) -> None:
@@ -194,8 +216,11 @@ def _replace(typer: LiveTyper, delete: int, add: str) -> None:
     expected = typer.typed[len(typer.typed) - delete:]
     selected = output.select_before_caret(delete)
     if not selected:  # UI Automation cannot select here (or shows nothing yet): Shift+Left, checked the same way
-        keys = output.send_select_back(delete, lambda: typer.aborted)
+        keys = output.send_select_back(delete, lambda: _must_stop(typer))
         selected = output.selected_text() if keys == delete and not typer.aborted else ""
+    if output.foreground_window() != typer.window:  # no key may go into the other window
+        typer.broken = BROKEN_WINDOW
+        return
     if typer.aborted or _normalize(selected or "") != _normalize(expected):
         output.send_key("right")  # drop the selection, the text stays as it was
         if not typer.aborted:
