@@ -1,5 +1,5 @@
 // Floating session window: live transcript, own notes and summary for one recording, plus a stop button.
-import { call, on, pendingCalls } from './api.js';
+import { call, on } from './api.js';
 import { escapeHtml } from './format.js';
 import { clearLivePreview, clock, livePreviewHtml, resetLivePreview, setLivePreview, transcriptHtml } from './transcript.js';
 
@@ -13,8 +13,6 @@ let detail = null;
 let tab = 'transcript';
 let pendingNotes = null; // typed but not yet saved
 let saveTimer = null;
-let accountId = null; // the account that is signed in
-let ownerId = null; // the account of the shown session; session ids repeat between accounts
 
 const app = document.getElementById('session-app');
 app.innerHTML = `
@@ -35,8 +33,6 @@ app.innerHTML = `
 async function load() {
   if (!sessionId) return;
   try {
-    accountId = (await call('auth_status')).account?.id ?? null;
-    ownerId = accountId;
     detail = await call('session_get', { id: sessionId });
     render();
   } catch (err) {
@@ -112,14 +108,14 @@ function renderFoot() {
 async function flushNotes() {
   clearTimeout(saveTimer);
   saveTimer = null;
-  if (pendingNotes === null || !detail || accountId !== ownerId) return;
+  if (pendingNotes === null || !detail) return;
   const notes = pendingNotes;
   pendingNotes = null;
   try {
     await call('session_update_notes', { id: sessionId, notes });
     detail = { ...detail, notes };
   } catch (err) {
-    pendingNotes ??= notes; // keep the text, a later edit or flush retries; newer text wins
+    pendingNotes = notes; // keep the text, a later edit or flush retries
     app.querySelector('#sw-meta').textContent = `Notizen nicht gespeichert: ${err.message}`;
   }
 }
@@ -131,13 +127,6 @@ app.addEventListener('input', (e) => {
   saveTimer = setTimeout(flushNotes, SAVE_DELAY_MS);
 });
 window.addEventListener('blur', flushNotes);
-
-// main.js asks before it destroys the hidden window: nothing may be on its way or unsaved
-window.murmelIdle = () => {
-  const idle = pendingNotes === null && pendingCalls() === 0;
-  if (!idle) flushNotes(); // retries a failed save
-  return { idle };
-};
 
 // ---- interaction ---------------------------------------------------------------
 app.addEventListener('click', async (e) => {
@@ -166,8 +155,6 @@ app.addEventListener('click', async (e) => {
 });
 
 // ---- engine events --------------------------------------------------------------
-on('account', ({ account }) => { accountId = account?.id ?? null; });
-
 on('session_segment', ({ session_id: id, segment }) => {
   if (!detail || id !== sessionId || detail.segments.some((s) => s.id === segment.id)) return;
   clearLivePreview(segment.speaker);

@@ -1,4 +1,4 @@
-import { call, on, pendingCalls } from './api.js';
+import { call, on } from './api.js';
 import { escapeHtml } from './format.js';
 import { showAuth, hideAuth, initials } from './auth.js';
 import * as home from './pages/home.js';
@@ -92,8 +92,17 @@ function navigate(page) {
   document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === `page-${page}`));
   document.getElementById('panel').scrollTop = 0;
   closeAccountMenu();
-  if (state.account) PAGES[page].show?.(document.getElementById(`page-${page}`), ctx);
+  const shown = state.account && PAGES[page].show?.(document.getElementById(`page-${page}`), ctx);
+  if (page === 'notes') Promise.resolve(shown).then(replaySessionWarnings);
   if (page === 'style') { writePref(accountPref('murmel.style-visited'), '1'); renderOnboarding(); }
+}
+
+// warnings of the running session raised before this window existed were collected by the island
+async function replaySessionWarnings() {
+  const raised = await window.murmel.getSessionWarnings();
+  Object.entries(raised?.warnings ?? {}).forEach(([kind, text]) => {
+    notes.onSessionEvent({ type: 'session_warning', session_id: raised.id, kind, text });
+  });
 }
 
 // ---- engine status ---------------------------------------------------------
@@ -211,20 +220,6 @@ function wireChrome() {
   else applyTheme(readPref(THEME_KEY, 'dark'));
   if (readPref(SIDEBAR_KEY, '0') === '1') document.body.classList.add('sidebar-collapsed');
 }
-
-// ---- may main.js destroy the hidden window? -------------------------------------
-// Only if nothing would be lost: no request on its way, no dialog, editor, playback or unsent input.
-window.murmelIdle = () => {
-  document.activeElement?.blur(); // fires the change event of a focused field, which saves it
-  const busy = pendingCalls() > 0
-    || !document.getElementById('modal').hidden
-    || document.querySelector('.h-row.editing') !== null
-    || !document.getElementById('player').paused
-    || notes.unsaved()
-    || [...document.querySelectorAll('#st-app-input, #st-try, #au-name, #au-pw, #au-login[name="email"]')]
-      .some((el) => el.value !== '');
-  return { idle: !busy, page: state.page };
-};
 
 function boot() {
   wireChrome();
