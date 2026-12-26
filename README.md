@@ -71,9 +71,9 @@ Murmel ist ein Klon von Wispr Flow mit demselben Workflow, aber ohne Abo und ohn
 3. Die Installation braucht keine Administratorrechte.
 4. Murmel über das Startmenü starten. Das Tray-Icon öffnet die App jederzeit wieder.
 
-Beim ersten Start lädt Murmel das Spracherkennungsmodell (ca. 1,6 GB) herunter. Danach läuft alles lokal, außer du schaltest ElevenLabs ein.
+Beim ersten Start lädt Murmel das Spracherkennungsmodell herunter (ca. 1,6 GB, ohne nutzbare NVIDIA-Karte ein kleineres mit ca. 0,5 GB). Danach läuft alles lokal, außer du schaltest ElevenLabs ein.
 
-> Für beste Geschwindigkeit braucht Murmel eine NVIDIA-Grafikkarte mit aktuellem Treiber. Ohne GPU läuft die Erkennung auf dem Prozessor und dauert etwas länger.
+> Für beste Geschwindigkeit braucht Murmel eine NVIDIA-Grafikkarte mit aktuellem Treiber. Ohne nutzbare NVIDIA-Karte rechnet Murmel mit einem kleineren Modell auf dem Prozessor: Das dauert länger, und der Text wird ungenauer.
 
 <details>
 <summary><b>Aus dem Quellcode installieren</b></summary>
@@ -137,7 +137,7 @@ Alle Einstellungen findest du im Dashboard unter **Einstellungen**. Sie werden p
 - **Kein mitgelieferter Schlüssel:** Murmel enthält keinen ElevenLabs-Schlüssel, jeder trägt in den Einstellungen seinen [eigenen](https://elevenlabs.io/app/settings/api-keys) mit dem Recht „Speech to Text“ ein. Er wird mit Windows (DPAPI) verschlüsselt im Account-Ordner gespeichert.
 - **Accounts sind lokal.** Passwörter werden mit scrypt gehasht.
 - **Daten liegen unter** `%APPDATA%\Murmel\accounts\<id>\`. Du kannst den Ordner jederzeit löschen oder sichern.
-- **Netzwerkzugriffe** gibt es nur für den einmaligen Modell-Download von Hugging Face und, falls aktiviert, für ElevenLabs und deinen lokalen LM-Studio-Server.
+- **Netzwerkzugriffe** gibt es nur für den einmaligen Modell-Download von Hugging Face (bei Parakeet zusätzlich eine Programmbibliothek von GitHub) und, falls aktiviert, für ElevenLabs und deinen lokalen LM-Studio-Server.
 
 ## Fehlerbehebung
 
@@ -180,6 +180,6 @@ Murmel steht unter der [MIT-Lizenz](LICENSE).
 
 ## Danksagung
 
-Murmel baut auf [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [OpenAI Whisper](https://github.com/openai/whisper), [CTranslate2](https://github.com/OpenNMT/CTranslate2), [Electron](https://www.electronjs.org/) und weiteren Open-Source-Projekten auf. Die vollständige Liste steht in den Abhängigkeiten von `requirements.txt` und `app/package.json`. Funktionsumfang und Bedienung orientieren sich an [Wispr Flow](https://wisprflow.ai/).
+Murmel baut auf [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [OpenAI Whisper](https://github.com/openai/whisper), [CTranslate2](https://github.com/OpenNMT/CTranslate2), [Electron](https://www.electronjs.org/) und weiteren Open-Source-Projekten auf. Das wählbare Modell [Parakeet TDT 0.6b v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) stammt von NVIDIA ([CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/), als GGUF verkleinert) und läuft mit [parakeet.cpp](https://github.com/mudler/parakeet.cpp) (MIT). Die Liste der übrigen Pakete steht in den Abhängigkeiten von `requirements.txt` und `app/package.json`. Funktionsumfang und Bedienung orientieren sich an [Wispr Flow](https://wisprflow.ai/).
 
 Schriften und Icons kommen von [Fontsource](https://fontsource.org/) (Figtree, EB Garamond) und [Lucide](https://lucide.dev/). Hintergrundfotos stammen von [Unsplash](https://unsplash.com/license).
