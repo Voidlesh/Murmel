@@ -2,7 +2,7 @@
 
 ## Heute Abend: Probelauf (10 Minuten)
 
-1. **Installer holen:** Auf GitHub unter *Actions → Windows build* den neuesten grünen Lauf öffnen. Unten unter *Artifacts* die Datei **Murmel-Setup** herunterladen. Das ZIP entpacken und `Murmel-Setup-1.0.0.exe` starten. Windows warnt eventuell: *Weitere Informationen → Trotzdem ausführen*.
+1. **Installer holen:** Auf der [Releases-Seite](https://github.com/Voidlesh/Murmel/releases/latest) die Datei `Murmel-Setup-x.y.z.exe` herunterladen und starten. Windows warnt eventuell: *Weitere Informationen → Trotzdem ausführen*.
 2. **Murmel starten und warten,** bis oben rechts „Bereit · CUDA“ steht. Beim ersten Start lädt Murmel das Sprachmodell (rund 1,6 GB). Steht dort „CPU“, die NVIDIA-Treiber aktualisieren, sonst wird das Transkript ungenauer.
 3. **Kopfhörer anschließen,** dann ein deutsches Vortragsvideo auf YouTube starten und über die Kopfhörer hören.
 4. **Notizen → Neue Sitzung:**

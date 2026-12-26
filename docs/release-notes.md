@@ -1,4 +1,4 @@
-## Nächste Version
+## Murmel 1.4.0
 
 - **ElevenLabs als Alternative:** Unter Einstellungen → „Diktate erkennen“ schaltest du zwischen „Auf diesem PC“ und „ElevenLabs (Cloud)“ um, ohne Neustart. Mit ElevenLabs liegt kein Sprachmodell im Speicher. Dafür gehen der Ton deiner Diktate und die Begriffe aus deinem Wörterbuch an ElevenLabs, es braucht Internet und kostet dort Guthaben: laut Preisliste 0,22 $ je Stunde Ton, mit Begriffen im Wörterbuch 0,05 $ mehr (Stand Dezember 2026). Standard bleibt die Erkennung auf deinem PC.
 - **Eigener Schlüssel:** Murmel bringt keinen ElevenLabs-Schlüssel mit. Du trägst deinen eigenen ein (Recht „Speech to Text“). Er wird verschlüsselt gespeichert, gilt nur für deinen Account und lässt sich jederzeit entfernen.
@@ -60,4 +60,4 @@ Die Notizen-Aufnahme ist jetzt für lange Online-Vorlesungen gebaut: zuverlässi
 Die KI-Zusammenfassung ist vorerst ausgeblendet.
 
 ### Installation
-`Murmel-Setup-1.2.0.exe` herunterladen und starten. Bestehende Accounts, Verläufe und Einstellungen bleiben erhalten. Der Installer ist nicht signiert: Windows-Warnung mit *Weitere Informationen → Trotzdem ausführen* bestätigen.
+`Murmel-Setup-1.4.0.exe` herunterladen und starten. Bestehende Accounts, Verläufe und Einstellungen bleiben erhalten. Der Installer ist nicht signiert: Windows-Warnung mit *Weitere Informationen → Trotzdem ausführen* bestätigen.
