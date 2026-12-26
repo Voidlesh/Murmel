@@ -490,15 +490,17 @@ class Engine:
             self.recorder.start(self.settings.get("mic_device"))
             if self.settings.get("duck_audio"):
                 self.ducker.duck(float(self.settings.get("duck_level", ducking.DEFAULT_FACTOR)))
+            self._started_at = time.monotonic()
+            self.hands_free = False
+            # The dictation exists before the first await: a release or Esc that is already waiting finds it.
+            dictation = self._dictation = self._begin_dictation()
         except Exception as exc:  # noqa: BLE001
             log.exception("Aufnahme-Start fehlgeschlagen")
+            self.recorder.stop()  # without a dictation neither the release nor Esc would switch the microphone off
+            self.ducker.restore()
             self.hotkey.set_recording(False)
-            await self._set_state("error", f"Mikrofon-Fehler: {exc}")
+            await self._set_state("error", f"Aufnahme nicht gestartet: {exc}")
             return
-        self._started_at = time.monotonic()
-        self.hands_free = False
-        # The dictation exists before the first await: a release or Esc that is already waiting finds it.
-        dictation = self._dictation = self._begin_dictation()
         await self._set_state("recording")
         if dictation.fallback and not dictation.cancelled:
             await self._tell_fallback(elevenlabs.ElevenLabsError("no_key"))

@@ -201,6 +201,26 @@ def test_cancel_clears_the_text_and_pastes_nothing(engine):
     assert engine.state_detail == "Abgebrochen"
 
 
+def test_a_failing_start_switches_the_microphone_off_again(engine, monkeypatch):
+    def locked():
+        raise RuntimeError("database is locked")
+
+    async def scenario():
+        monkeypatch.setattr(engine, "_begin_dictation", locked)
+        await engine.start_recording()
+        assert engine.state == "error"
+        assert not engine.recorder.active
+        monkeypatch.undo()
+        monkeypatch.setattr(output, "foreground_app", lambda: ("notepad.exe", "Unbenannt"))
+        monkeypatch.setattr(output, "focused_text_input", lambda: True)
+        monkeypatch.setattr(output, "caret_rect", lambda: None)
+        await engine.start_recording()  # the next press works
+        assert engine.state == "recording"
+        await engine.cancel_recording()
+
+    asyncio.run(scenario())
+
+
 def test_recording_start_loads_an_unloaded_model(engine):
     engine.transcriber.loaded = False
 
