@@ -20,15 +20,18 @@ const UNLOAD_OPTIONS = [
 const BROWSER_KEY_NAMES = { Control: 'ctrl', Meta: 'windows', Alt: 'alt', AltGraph: 'alt gr', Shift: 'shift', CapsLock: 'caps lock', ' ': 'space', ScrollLock: 'scroll lock', Pause: 'pause', Insert: 'insert' };
 const MODIFIERS = ['ctrl', 'windows', 'alt', 'shift'];
 
+const KEY_URL = 'https://elevenlabs.io/app/settings/api-keys';
+
 let root;
 let ctx;
+let keyStored = false; // all the page ever learns about the key
 
 export function init(el, context) {
   root = el;
   ctx = context;
   root.innerHTML = `
     <div class="page-head"><div><h1 class="page-title">Einstellungen</h1>
-      <p class="page-sub">Alles läuft lokal auf deinem PC – keine Cloud, keine Kosten.</p></div></div>
+      <p class="page-sub" id="set-where"></p></div></div>
 
     <h2 class="section-title">Account</h2>
     <div class="settings-list card">
@@ -71,12 +74,18 @@ export function init(el, context) {
 
     <h2 class="section-title">Sprache & Erkennung</h2>
     <div class="settings-list card">
+      <div class="setting-row"><div><b>Diktate erkennen</b><p class="hint-text" id="stt-hint"></p></div>
+        <div class="segmented" id="set-stt"><button data-stt="local"><span class="ic i-monitor"></span>Auf diesem PC</button><button data-stt="elevenlabs"><span class="ic i-cloud"></span>ElevenLabs (Cloud)</button></div></div>
+      <div class="setting-row"><div><b>ElevenLabs-Schlüssel</b><p class="hint-text" id="key-hint"></p></div>
+        <div class="setting-actions"><button class="btn" id="key-edit"><span class="ic i-key-round"></span><span id="key-edit-label"></span></button>
+          <button class="btn btn-danger" id="key-remove" hidden><span class="ic i-trash-2"></span>Entfernen</button></div></div>
       <div class="setting-row"><div><b>Sprache</b><p class="hint-text">Bei Whisper ist eine feste Sprache schneller und genauer als „Automatisch“. Parakeet erkennt die Sprache immer selbst.</p></div>
         <select class="select narrow" id="set-lang">${LANGUAGES.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
       <div class="setting-row"><div><b>Mikrofon</b></div><select class="select narrow" id="set-mic"></select></div>
+      <div class="setting-row setting-note" id="local-note" hidden><p class="hint-text">Du diktierst gerade mit ElevenLabs. Die Einstellungen ab hier gelten deshalb nur für Notizen, Importe und als Ersatz, wenn ElevenLabs ausfällt.</p></div>
       <div class="setting-row"><div><b>Sprachmodell</b><p class="hint-text">Wird beim ersten Wechsel einmalig heruntergeladen. Parakeet kann 25 europäische Sprachen (Türkisch gehört nicht dazu). Es hört nicht auf Wörterbuch und Fachbegriffe, deine Ersetzungen wirken weiter.</p></div>
         <select class="select narrow" id="set-model">${MODELS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
-      <div class="setting-row"><div><b>Sprachmodell entladen</b><p class="hint-text">Gibt Arbeits- und Grafikspeicher frei, wenn du eine Weile nicht diktierst. Beim nächsten Diktat lädt es neu, während du schon sprichst.</p></div>
+      <div class="setting-row"><div><b>Sprachmodell entladen</b><p class="hint-text" id="unload-hint"></p></div>
         <select class="select narrow" id="set-unload">${UNLOAD_OPTIONS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
       <div class="setting-row"><div><b>Rechenwerk</b><p class="hint-text">GPU ist um ein Vielfaches schneller. Whisper nutzt CUDA, Parakeet Vulkan.</p></div>
         <select class="select narrow" id="set-device"><option value="auto">Automatisch</option><option value="cuda">GPU</option><option value="cpu">CPU</option></select></div>
@@ -95,7 +104,7 @@ export function init(el, context) {
       <div class="setting-row"><div><b>Datenordner</b><p class="hint-text">Verlauf, Wörterbuch, Einstellungen und Logs.</p></div>
         <button class="btn" id="set-folder"><span class="ic i-folder-open"></span>Öffnen</button></div>
     </div>
-    <p class="about hint-text">Murmel · lokal auf deinem PC · <span id="set-engine"></span><br>
+    <p class="about hint-text">Murmel · <span id="set-engine"></span><br>
       Whisper läuft mit faster-whisper · Parakeet TDT 0.6b v3 von <a href="https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3" target="_blank">NVIDIA</a> (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank">CC-BY 4.0</a>, als GGUF verkleinert) · läuft mit <a href="https://github.com/mudler/parakeet.cpp" target="_blank">parakeet.cpp</a> (MIT)</p>`;
 
   bind('#set-name', 'change', (e) => ({ user_name: e.target.value.trim() }));
@@ -106,9 +115,9 @@ export function init(el, context) {
   bind('#set-duck', 'change', (e) => ({ duck_audio: e.target.checked }));
   bind('#set-lang', 'change', (e) => ({ language: e.target.value }));
   bind('#set-mic', 'change', (e) => ({ mic_device: e.target.value === '' ? null : Number(e.target.value) }));
-  bind('#set-model', 'change', (e) => ({ model: e.target.value }), 'Modell wird geladen – das kann beim ersten Mal etwas dauern.');
+  bind('#set-model', 'change', (e) => ({ model: e.target.value }), () => (localModelInUse() ? 'Modell wird geladen – das kann beim ersten Mal etwas dauern.' : 'Gespeichert. Das Modell lädt, sobald es gebraucht wird.'));
   bind('#set-unload', 'change', (e) => ({ model_idle_unload_min: Number(e.target.value) }));
-  bind('#set-device', 'change', (e) => ({ device: e.target.value }), 'Modell wird neu geladen …');
+  bind('#set-device', 'change', (e) => ({ device: e.target.value }), () => (localModelInUse() ? 'Modell wird neu geladen …' : 'Gespeichert'));
   bind('#set-clip', 'change', (e) => ({ restore_clipboard: e.target.checked }));
   bind('#set-copy', 'change', (e) => ({ copy_fallback: e.target.checked }));
   bind('#set-audio', 'change', (e) => ({ keep_audio: e.target.checked }));
@@ -117,6 +126,12 @@ export function init(el, context) {
     const b = e.target.closest('[data-beam]');
     if (b) { await save({ beam_size: Number(b.dataset.beam) }); render(); }
   });
+  root.querySelector('#set-stt').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-stt]');
+    if (b) chooseStt(b.dataset.stt);
+  });
+  root.querySelector('#key-edit').addEventListener('click', () => editKey(false));
+  root.querySelector('#key-remove').addEventListener('click', removeKey);
   root.querySelector('#set-hotkey-record').addEventListener('click', () => recordHotkey('hotkey', 'Neue Diktier-Taste'));
   root.querySelector('#set-session-record').addEventListener('click', () => recordHotkey('session_hotkey', 'Neue Sitzungs-Taste'));
   root.querySelector('#set-session-clear').addEventListener('click', async () => {
@@ -130,6 +145,85 @@ export function init(el, context) {
   root.querySelector('#acc-pw').addEventListener('click', changePassword);
   root.querySelector('#acc-logout').addEventListener('click', () => ctx.logout());
   root.querySelector('#acc-delete').addEventListener('click', deleteAccount);
+}
+
+async function chooseStt(engine) {
+  if (engine === ctx.settings.stt_engine) return;
+  if (engine === 'elevenlabs' && !keyStored) { editKey(true); return; }
+  if (await save({ stt_engine: engine })) {
+    ctx.toast(engine === 'local' ? 'Diktate laufen wieder auf diesem PC' : 'Diktate laufen jetzt über ElevenLabs');
+    render();
+  }
+}
+
+/** Asks for the user's own key. The engine checks and stores it; the page never gets it back. */
+function editKey(thenSwitch) {
+  let open = true;
+  const { el, close } = ctx.modal(`
+    <h3>Dein ElevenLabs-Schlüssel</h3>
+    <p class="hint-text">Murmel bringt keinen Schlüssel mit, du brauchst einen eigenen: Öffne <a href="${KEY_URL}" target="_blank">elevenlabs.io → API Keys</a>, erstelle einen Schlüssel mit dem Recht „Speech to Text“ und füge ihn hier ein.${thenSwitch ? ' Danach laufen deine Diktate über ElevenLabs.' : ''}</p>
+    <form id="key-form"><div class="field top-gap"><label for="key-value">API-Schlüssel</label>
+      <input class="input" id="key-value" type="password" autocomplete="off" spellcheck="false" maxlength="200"/></div>
+    <p class="hint-text top-gap">Er wird verschlüsselt auf diesem PC gespeichert und gilt nur für deinen Account. Beim Speichern prüft Murmel ihn kurz bei ElevenLabs, ohne Ton zu senden.</p>
+    <div class="modal-actions"><button type="button" class="btn btn-ghost" data-close>Abbrechen</button><button type="submit" class="btn btn-light" id="key-save">Prüfen und speichern</button></div></form>`, { onClose: () => { open = false; } });
+  el.querySelector('#key-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const button = el.querySelector('#key-save');
+    button.disabled = true;
+    const key = el.querySelector('#key-value').value;
+    try {
+      const { warning } = await ctx.call('elevenlabs_key_check', { key });
+      if (!open) return; // cancelled during the check: nothing is stored
+      close(); // from here on there is nothing left to cancel
+      await ctx.call('elevenlabs_key_save', { key });
+      keyStored = true;
+      if (thenSwitch) await ctx.saveSettings({ stt_engine: 'elevenlabs' });
+      ctx.toast(warning || (thenSwitch ? 'Schlüssel gespeichert, Diktate laufen jetzt über ElevenLabs' : 'Schlüssel gespeichert'), Boolean(warning));
+      render();
+    } catch (err) {
+      if (!button.isConnected) render(); // it failed after the dialog was gone
+      button.disabled = false;
+      ctx.toast(err.message, true);
+    }
+  });
+}
+
+async function removeKey() {
+  if (!await ctx.confirm('ElevenLabs-Schlüssel entfernen?', 'Deine Diktate laufen danach auf diesem PC. Bei ElevenLabs selbst bleibt der Schlüssel gültig, bis du ihn dort löschst.', 'Entfernen')) return;
+  try {
+    await ctx.saveSettings({ stt_engine: 'local' });
+    await ctx.call('elevenlabs_key_remove');
+    keyStored = false;
+    ctx.toast('Schlüssel entfernt');
+  } catch (err) {
+    ctx.toast(err.message, true);
+  }
+  render();
+}
+
+function renderStt() {
+  const cloud = ctx.settings.stt_engine === 'elevenlabs';
+  const text = (sel, value) => { root.querySelector(sel).textContent = value; };
+  text('#set-where', cloud
+    ? 'Der Ton deiner Diktate und die Begriffe aus deinem Wörterbuch gehen zur Erkennung an ElevenLabs. Alles andere bleibt auf diesem PC.'
+    : 'Alles läuft auf deinem PC, ohne Cloud und ohne Kosten.');
+  root.querySelectorAll('#set-stt button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.stt === ctx.settings.stt_engine);
+    b.setAttribute('aria-pressed', String(b.dataset.stt === ctx.settings.stt_engine));
+  });
+  text('#stt-hint', cloud
+    ? 'Dein Ton geht beim Sprechen an ElevenLabs, dazu die Begriffe aus deinem Wörterbuch. Das braucht Internet und kostet dein Guthaben dort: laut Preisliste 0,22 $ je Stunde Ton, mit Begriffen im Wörterbuch 0,05 $ mehr (Stand Dezember 2026). Dafür liegt kein Sprachmodell im Speicher. Fällt ElevenLabs aus, erkennt dieser PC das Diktat. Notizen und Importe laufen immer auf diesem PC.'
+    : 'Kostenlos und ohne Internet, das Sprachmodell belegt dafür Speicher und Grafikkarte. ElevenLabs entlastet den PC und ist je nach Rechner schneller. Dafür gehen dein Ton und die Begriffe aus deinem Wörterbuch ins Internet, und jede Stunde kostet Guthaben (laut Preisliste 0,22 $, mit Begriffen im Wörterbuch 0,05 $ mehr, Stand Dezember 2026). Notizen und Importe laufen immer auf diesem PC.');
+  root.querySelector('#key-hint').innerHTML = keyStored
+    ? 'Hinterlegt und verschlüsselt gespeichert, nur für deinen Account.'
+    : `Nur für ElevenLabs nötig. Du brauchst einen eigenen Schlüssel mit dem Recht „Speech to Text“: <a href="${KEY_URL}" target="_blank">bei ElevenLabs erstellen</a>.`;
+  text('#key-edit-label', keyStored ? 'Ändern' : 'Eingeben');
+  root.querySelector('#key-remove').hidden = !keyStored;
+  root.querySelector('#local-note').hidden = !cloud;
+  root.querySelector('#set-unload').disabled = cloud;
+  text('#unload-hint', cloud
+    ? 'Mit ElevenLabs entlädt Murmel das Modell immer 2 Minuten nach der letzten Nutzung. Deine Auswahl gilt wieder, wenn du auf diesem PC diktierst.'
+    : 'Gibt Arbeits- und Grafikspeicher frei, wenn du eine Weile nicht diktierst. Beim nächsten Diktat lädt es neu, während du schon sprichst.');
 }
 
 function renderAccount() {
@@ -195,6 +289,12 @@ function deleteAccount() {
 export async function show() {
   render();
   renderAccount();
+  try {
+    keyStored = (await ctx.call('elevenlabs_status')).stored;
+    renderStt();
+  } catch (err) {
+    ctx.toast(err.message, true);
+  }
   root.querySelector('#set-autostart').checked = await window.murmel.getAutostart();
   try {
     const mics = await ctx.call('microphones');
@@ -211,10 +311,12 @@ export function onEngineState(msg) {
   if (el) el.textContent = msg.detail || msg.state;
 }
 
+const localModelInUse = () => ctx.settings.stt_engine === 'local';
+
 function bind(sel, event, toPatch, notice) {
   root.querySelector(sel).addEventListener(event, async (e) => {
     if (await save(toPatch(e))) {
-      if (notice) ctx.toast(notice);
+      if (notice) ctx.toast(notice());
       render();
     }
   });
@@ -249,6 +351,7 @@ function render() {
   root.querySelector('#set-lang').value = s.language;
   root.querySelector('#set-model').value = s.model;
   root.querySelector('#set-device').value = s.device;
+  renderStt();
   root.querySelector('#set-unload').value = String(s.model_idle_unload_min);
   root.querySelector('#set-clip').checked = s.restore_clipboard;
   root.querySelector('#set-copy').checked = s.copy_fallback;

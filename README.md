@@ -18,14 +18,14 @@ Taste halten, sprechen, loslassen – der Text landet dort, wo dein Cursor gerad
 
 </div>
 
-Murmel ist ein Klon von Wispr Flow mit demselben Workflow, aber ohne Abo und ohne Cloud. Die Spracherkennung läuft auf deinem eigenen Rechner, nach dem einmaligen Modell-Download brauchst du kein Internet.
+Murmel ist ein Klon von Wispr Flow mit demselben Workflow, aber ohne Abo und ohne Cloud-Zwang. Die Spracherkennung läuft auf deinem eigenen Rechner, nach dem einmaligen Modell-Download brauchst du kein Internet. Wer will, kann Diktate stattdessen über [ElevenLabs](https://elevenlabs.io/) erkennen lassen.
 
 > Murmel ist ein unabhängiges Open-Source-Projekt und steht in keiner Verbindung zu Wispr Flow.
 
 ## Highlights
 
 - **Kostenlos:** keine Konten bei Drittanbietern, keine Abos, keine Limits.
-- **Lokal:** deine Stimme verlässt deinen PC nicht.
+- **Lokal:** deine Stimme verlässt deinen PC nicht, solange du nicht selbst ElevenLabs einschaltest.
 - **Schnell:** [faster-whisper](https://github.com/SYSTRAN/faster-whisper) rechnet auf der NVIDIA-GPU (CUDA) und wandelt fertige Sätze schon um, während du noch sprichst. Nach dem Loslassen fehlt meist nur noch das letzte Stück.
 - **Sparsam:** Nach 5 Minuten ohne Diktat gibt Murmel den Speicher des Sprachmodells frei und lädt es beim nächsten Diktat neu, während du sprichst.
 - **Überall:** Murmel schreibt in das Fenster, das gerade aktiv ist – Browser, Mail, Editor, Chat, Textverarbeitung.
@@ -43,6 +43,7 @@ Murmel ist ein Klon von Wispr Flow mit demselben Workflow, aber ohne Abo und ohn
 - **Insights:** Wörter pro Minute, Streaks, Zeitersparnis und Nutzung nach App.
 - **Mehrere Accounts:** Verlauf, Wörterbuch und Statistiken getrennt pro Account.
 - **Island-Overlay:** dezentes Status-Element am Bildschirmrand, per Rechtsklick steuerbar.
+- **Optional ElevenLabs:** Diktate in der Cloud erkennen statt auf dem eigenen PC, umschaltbar in den Einstellungen. Spart Arbeits- und Grafikspeicher, braucht Internet und kostet Guthaben bei ElevenLabs. Fällt der Dienst aus, erkennt das lokale Modell das Diktat. Standardmäßig aus.
 - **Optionaler KI-Feinschliff:** Umformulierung über einen lokalen [LM Studio](https://lmstudio.ai/)-Server. Standardmäßig aus.
 
 ## Screenshots
@@ -70,7 +71,7 @@ Murmel ist ein Klon von Wispr Flow mit demselben Workflow, aber ohne Abo und ohn
 3. Die Installation braucht keine Administratorrechte.
 4. Murmel über das Startmenü starten. Das Tray-Icon öffnet die App jederzeit wieder.
 
-Beim ersten Start lädt Murmel das Spracherkennungsmodell (ca. 1,6 GB) herunter. Danach läuft alles lokal.
+Beim ersten Start lädt Murmel das Spracherkennungsmodell (ca. 1,6 GB) herunter. Danach läuft alles lokal, außer du schaltest ElevenLabs ein.
 
 > Für beste Geschwindigkeit braucht Murmel eine NVIDIA-Grafikkarte mit aktuellem Treiber. Ohne GPU läuft die Erkennung auf dem Prozessor und dauert etwas länger.
 
@@ -116,7 +117,8 @@ Alle Einstellungen findest du im Dashboard unter **Einstellungen**. Sie werden p
 |---|---|---|
 | `hotkey` | `caps lock` | Diktier-Taste |
 | `language` | `de` | Sprache der Spracherkennung |
-| `model` | `large-v3-turbo` | Sprachmodell: Whisper (`tiny` bis `large-v3`) oder Parakeet v3 |
+| `stt_engine` | `local` | Erkennung für Diktate: `local` (auf diesem PC) oder `elevenlabs` (Cloud, eigener Schlüssel nötig) |
+| `model` | `large-v3-turbo` | Lokales Sprachmodell: Whisper (`tiny` bis `large-v3`) oder Parakeet v3 |
 | `device` | `auto` | `auto`, `cuda` oder `cpu` |
 | `model_idle_unload_min` | `5` | Sprachmodell nach so vielen Minuten ohne Diktat entladen, `0` = nie |
 | `dictation_live_text` | `true` | Text schon beim Sprechen zeigen |
@@ -130,10 +132,12 @@ Alle Einstellungen findest du im Dashboard unter **Einstellungen**. Sie werden p
 
 ## Datenschutz
 
-- **Audio und Text bleiben auf deinem PC.** Die Spracherkennung läuft lokal.
+- **Audio und Text bleiben auf deinem PC.** Die Spracherkennung läuft im Standard lokal.
+- **ElevenLabs ist freiwillig.** Schaltest du es ein, gehen der Ton deiner Diktate und die Begriffe aus deinem Wörterbuch an ElevenLabs. Notizen, Importe und „Transkript neu erzeugen“ bleiben immer lokal.
+- **Kein mitgelieferter Schlüssel:** Murmel enthält keinen ElevenLabs-Schlüssel, jeder trägt in den Einstellungen seinen [eigenen](https://elevenlabs.io/app/settings/api-keys) mit dem Recht „Speech to Text“ ein. Er wird mit Windows (DPAPI) verschlüsselt im Account-Ordner gespeichert.
 - **Accounts sind lokal.** Passwörter werden mit scrypt gehasht.
 - **Daten liegen unter** `%APPDATA%\Murmel\accounts\<id>\`. Du kannst den Ordner jederzeit löschen oder sichern.
-- **Netzwerkzugriffe** gibt es nur für den einmaligen Modell-Download von Hugging Face und, falls aktiviert, für deinen lokalen LM-Studio-Server.
+- **Netzwerkzugriffe** gibt es nur für den einmaligen Modell-Download von Hugging Face und, falls aktiviert, für ElevenLabs und deinen lokalen LM-Studio-Server.
 
 ## Fehlerbehebung
 

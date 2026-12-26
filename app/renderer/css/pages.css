@@ -19,6 +19,10 @@
 .h-meta { display: flex; flex-direction: column; gap: 1px; color: var(--muted); font-size: 12.5px; }
 .h-meta small { font-size: 11px; opacity: 0.8; text-transform: capitalize; }
 .h-text { white-space: pre-wrap; word-break: break-word; font-size: 14px; line-height: 1.5; color: var(--text); }
+.h-stt { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 5px; margin-top: 3px; font-size: 11.5px; color: var(--muted); }
+.h-stt .ic { width: 12px; height: 12px; }
+.h-stt .badge { white-space: nowrap; }
+.h-row.editing .h-stt { display: none; }
 .h-actions { display: flex; gap: 1px; opacity: 0; transition: opacity var(--fast); }
 .h-row:hover .h-actions, .h-row:focus-within .h-actions { opacity: 1; }
 .h-row.editing { grid-template-columns: 84px minmax(0, 1fr); background: var(--card-2); }
@@ -283,6 +287,11 @@ code { font-family: ui-monospace, 'Cascadia Code', monospace; font-size: 11.5px;
 .setting-row > div:first-child { max-width: 540px; }
 .setting-row b { font-weight: 600; font-size: 14px; }
 .setting-row .hint-text { font-size: 12px; }
+.setting-row a { color: inherit; }
+.setting-row .segmented { flex: none; }
+.setting-row .segmented .ic { width: 13px; height: 13px; margin-right: 6px; vertical-align: -2px; }
+.setting-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.setting-note { background: var(--card-2); }
 .account-id { display: flex; align-items: center; gap: 12px; }
 .account-id .avatar { width: 38px; height: 38px; font-size: 14px; }
 .llm-config { border-top: 1px solid transparent; }

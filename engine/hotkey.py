@@ -44,6 +44,7 @@ class HotkeyController:
         self._pressed_at = 0.0
         self._hands_free = False
         self._recording = False
+        self._esc_after_release = False
         self._tap_enabled = True
         self._hooks: list = []
         self._lock = threading.Lock()
@@ -73,6 +74,11 @@ class HotkeyController:
             self._recording = recording
             if not recording:
                 self._hands_free = False
+
+    def set_esc_after_release(self, on: bool) -> None:
+        """Esc also cancels while the text of a finished recording is still awaited."""
+        with self._lock:
+            self._esc_after_release = on
 
     def toggle_from_ui(self) -> None:
         with self._lock:
@@ -152,8 +158,10 @@ class HotkeyController:
 
     def _escape(self) -> None:
         with self._lock:
-            if not self._recording:
+            if self._recording:
+                self._recording = self._hands_free = False
+                self._pressed_at = 0.0
+            elif not self._esc_after_release:
                 return
-            self._recording = self._hands_free = False
-            self._pressed_at = 0.0
+            self._esc_after_release = False
         self._on_cancel()
