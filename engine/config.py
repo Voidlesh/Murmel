@@ -19,7 +19,8 @@ DEFAULTS: dict[str, Any] = {
     "hotkey": "caps lock",
     "tap_for_hands_free": True,
     "language": "de",
-    "model": "large-v3-turbo",
+    "stt_engine": "local",  # local | elevenlabs: what recognizes dictations; needs the account's own API key
+    "model": "large-v3-turbo",  # the local model, also while ElevenLabs is chosen: notes, imports and as a fallback
     "device": "auto",
     "model_idle_unload_min": 5,  # end the model process after this many idle minutes, 0 = keep it loaded
     "beam_size": 1,

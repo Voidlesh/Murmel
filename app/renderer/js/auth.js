@@ -36,7 +36,7 @@ function render() {
       <div class="auth-brand"><span class="brand-mark"><i></i><i></i><i></i><i></i></span>Murmel</div>
       <div class="auth-quote">
         <p class="serif">Sprich, als würdest du <em>tippen</em> –<br/>nur viermal so schnell.</p>
-        <span>Lokal auf deinem PC · keine Cloud · kostenlos</span>
+        <span>Lokal auf deinem PC · Cloud nur, wenn du willst · kostenlos</span>
       </div>
       <div class="auth-wave">${Array.from({ length: 28 }, (_, i) => `<i data-i="${i}"></i>`).join('')}</div>
     </div>

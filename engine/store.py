@@ -77,6 +77,8 @@ MIGRATIONS = (
     "ALTER TABLE transcripts ADD COLUMN fixes_words INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE transcripts ADD COLUMN fixes_dict INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE transcripts ADD COLUMN auto_text TEXT",
+    "ALTER TABLE transcripts ADD COLUMN stt_model TEXT NOT NULL DEFAULT ''",  # what recognized it; '' = older entries
+    "ALTER TABLE transcripts ADD COLUMN stt_fallback INTEGER NOT NULL DEFAULT 0",  # 1 = local, because the cloud failed
 )
 
 
@@ -119,14 +121,15 @@ class Store:
     def add_transcript(self, item: dict[str, Any]) -> dict[str, Any]:
         new_id = self._write(
             "INSERT INTO transcripts (created_at, raw_text, text, words, duration_s, process_ms, app,"
-            " window_title, category, language, audio_path, fixes_words, fixes_dict)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " window_title, category, language, audio_path, fixes_words, fixes_dict, stt_model, stt_fallback)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 item.get("created_at", time.time()), item["raw_text"], item["text"], item["words"],
                 item["duration_s"], item.get("process_ms", 0), item.get("app", ""),
                 item.get("window_title", ""), item.get("category", "other"),
                 item.get("language", ""), item.get("audio_path"),
                 item.get("fixes_words", 0), item.get("fixes_dict", 0),
+                item.get("stt_model", ""), int(item.get("stt_fallback", False)),
             ),
         )
         return self.get_transcript(new_id)

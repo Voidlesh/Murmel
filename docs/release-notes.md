@@ -1,3 +1,12 @@
+## Nächste Version
+
+- **ElevenLabs als Alternative:** Unter Einstellungen → „Diktate erkennen“ schaltest du zwischen „Auf diesem PC“ und „ElevenLabs (Cloud)“ um, ohne Neustart. Mit ElevenLabs liegt kein Sprachmodell im Speicher. Dafür geht der Ton deiner Diktate an ElevenLabs, es braucht Internet und kostet dort Guthaben: laut Preisliste 0,22 $ je Stunde Ton, mit Begriffen im Wörterbuch 0,05 $ mehr (Stand Dezember 2026). Standard bleibt die Erkennung auf deinem PC.
+- **Eigener Schlüssel:** Murmel bringt keinen ElevenLabs-Schlüssel mit. Du trägst deinen eigenen ein (Recht „Speech to Text“). Er wird verschlüsselt gespeichert, gilt nur für deinen Account und lässt sich jederzeit entfernen.
+- **Kein Diktat geht verloren:** Ist ElevenLabs nicht erreichbar, der Schlüssel ungültig oder das Guthaben leer, erkennt das lokale Modell die Aufnahme, und Murmel sagt dir, warum. Klappt auch das nicht, bleibt die Aufnahme als Audiodatei erhalten.
+- **Notizen bleiben lokal:** Sitzungen, Importe und „Transkript neu erzeugen“ laufen immer auf deinem PC.
+- **Vergleichen im Verlauf:** Bei jedem neuen Diktat steht, was den Text erkannt hat und wie lange du nach dem Loslassen gewartet hast.
+- **Esc auch nach dem Loslassen:** Solange der Text noch nicht da ist, bricht Esc das Diktat ab.
+
 ## Murmel 1.3.0
 
 - **Text direkt ins Feld:** Während du sprichst, schreibt Murmel laufend mit, meist wenige Wörter auf einmal, direkt an die Schreibmarke, in jedes Textfeld, das Windows auslesen kann, etwa in Chats, Notion, Notizen oder im Browser. Der Text erscheint in normaler Schrift, denn fremde Apps nehmen nur reinen Text an. Das jeweils letzte gehörte Wort wartet auf den nächsten Durchgang, weil es oft erst halb gesprochen ist. Während du sprichst, ändert Murmel nur das Ende, meist das letzte Wort, höchstens die letzten fünf. Ist ein Satzteil fertig, wird er noch einmal genauer erkannt, und seine Abweichungen werden in einem Schritt ersetzt (markieren, nachlesen, überschreiben; passt die Markierung nicht genau, hört Murmel auf und löscht nichts), statt sichtbar Buchstabe für Buchstabe gelöscht zu werden. Die „...“, die Whisper an Schnittstellen und bei Zögern setzt, entfernt Murmel, ebenso ein einzelnes „Um...“ oder „Äh...“. Beim Loslassen bessert Murmel nach, was beim Sprechen noch warten musste, etwa den Schlusspunkt, Großschreibung oder Füllwörter. Mit eingeschaltetem KI-Feinschliff kann Murmel dabei den ganzen diktierten Text ersetzen.

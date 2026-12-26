@@ -2,6 +2,7 @@ import { escapeHtml, hotkeyLabel, num, timeOfDay, dayLabel } from '../format.js'
 
 const PAGE_SIZE = 40;
 const SEARCH_DEBOUNCE_MS = 200;
+const CLOUD_MODEL = 'scribe_v3_live';
 const BANNER_SLIDE_MS = 2 * 60 * 60 * 1000; // a new slogan at most every two hours, checked on each visit
 const BANNER_SWAP_MS = 800;                 // matches the fade in app.css
 const BANNER_SLIDE_KEY = 'murmel.banner-slide';
@@ -227,13 +228,23 @@ function renderHistory() {
     </div>`).join('');
 }
 
+/** What recognized the text and how long it took after releasing the key. Older entries do not know it. */
+function sttHtml(it) {
+  if (!it.stt_model) return '';
+  const cloud = it.stt_model === CLOUD_MODEL;
+  const name = cloud ? 'ElevenLabs' : `Auf diesem PC (${escapeHtml(it.stt_model)})`;
+  const wait = (it.process_ms / 1000).toLocaleString('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `<div class="h-stt" title="Vom Loslassen der Taste bis der Text da war"><span class="ic ${cloud ? 'i-cloud' : 'i-monitor'}"></span>
+    <span>${name} · ${wait} s gewartet</span>${it.stt_fallback ? '<span class="badge amber">Ersatz für ElevenLabs</span>' : ''}</div>`;
+}
+
 function rowHtml(it) {
   const app = it.app ? it.app.replace(/\.exe$/i, '') : '';
   const playing = playingId === it.id;
   return `
     <div class="h-row" data-id="${it.id}">
       <div class="h-meta"><span>${timeOfDay(it.created_at)}</span>${app ? `<small>${escapeHtml(app)}</small>` : ''}</div>
-      <div class="h-text">${escapeHtml(it.text)}</div>
+      <div><div class="h-text">${escapeHtml(it.text)}</div>${sttHtml(it)}</div>
       <div class="h-actions">
         ${it.audio_path ? `<button class="icon-btn" data-act="play" title="${playing ? 'Stopp' : 'Anhören'}"><span class="ic ${playing ? 'i-pause' : 'i-play'}"></span></button>` : ''}
         <button class="icon-btn" data-act="copy" title="Kopieren"><span class="ic i-copy"></span></button>

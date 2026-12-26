@@ -12,6 +12,7 @@ const SOURCES = [
   ['both', 'Desktop-Audio + Mikrofon', 'Für Calls: Gegenüber und du getrennt. Mit Kopfhörern nutzen.'],
   ['mic', 'Nur Mikrofon', 'Für Gespräche im Raum.'],
 ];
+const ALWAYS_LOCAL = 'Notizen und Importe werden immer auf diesem PC erkannt, auch wenn du mit ElevenLabs diktierst.';
 const SOURCE_LABEL = { desktop: 'Desktop-Audio', both: 'Desktop + Mikrofon', mic: 'Mikrofon', import: 'Importiert' };
 const LANGUAGES = [['de', 'Deutsch'], ['en', 'Englisch'], ['auto', 'Automatisch erkennen']];
 const NEAR_BOTTOM_PX = 120;
@@ -158,7 +159,7 @@ function renderActions() {
     return;
   }
   box.innerHTML = `
-    <button class="btn btn-ghost" id="n-import" title="Eine Aufnahme aus OBS oder einer anderen App transkribieren"><span class="ic i-upload"></span>Aufnahme importieren</button>
+    <button class="btn btn-ghost" id="n-import" title="Eine Aufnahme aus OBS oder einer anderen App auf diesem PC transkribieren"><span class="ic i-upload"></span>Aufnahme importieren</button>
     <button class="btn btn-light" id="n-start"><span class="ic i-mic"></span>Neue Sitzung</button>`;
 }
 
@@ -214,7 +215,7 @@ function chipsHtml() {
   const stt = detail.stt || {};
   if (stt.model) {
     const cpu = stt.device === 'cpu';
-    chips.push(`<span class="tag${stt.fallback ? ' tag-warn' : ''}" title="${stt.fallback ? 'Die Grafikkarte ist nicht nutzbar, das Transkript wird ungenauer.' : 'Spracherkennung'}">${escapeHtml(stt.model)} · ${cpu ? 'CPU' : 'GPU'}</span>`);
+    chips.push(`<span class="tag${stt.fallback ? ' tag-warn' : ''}" title="${stt.fallback ? 'Die Grafikkarte ist nicht nutzbar, das Transkript wird ungenauer.' : 'Spracherkennung'}">${escapeHtml(stt.model)} ${stt.device ? ` · ${cpu ? 'CPU' : 'GPU'}` : ''}</span>`);
   }
   if (detail.terms) chips.push(`<span class="tag tag-soft" title="Fachbegriffe">${escapeHtml(detail.terms)}</span>`);
   return chips.join('');
@@ -373,6 +374,7 @@ function openStartDialog() {
       <div id="start-stt"></div>
       <label class="source-option"><input type="checkbox" name="live" ${s.session_live_text === false ? '' : 'checked'} />
         <span><b>Live-Text beim Sprechen</b><small>Der Satz erscheint, während er gesprochen wird. Braucht etwas mehr Rechenleistung der Grafikkarte.</small></span></label>
+      ${s.stt_engine === 'elevenlabs' ? `<p class="hint-text">${ALWAYS_LOCAL}</p>` : ''}
       <p class="hint-text">Tipp: Starte die Sitzung erst, wenn Kopfhörer verbunden sind und der Ton der Vorlesung läuft.</p>
       <div class="modal-actions"><button type="button" class="btn btn-ghost" data-close>Abbrechen</button>
         <button type="submit" class="btn btn-light" id="start-ok"><span class="ic i-mic"></span>Aufnahme starten</button></div>
@@ -519,7 +521,8 @@ async function copyAll() {
 async function rerun() {
   const ok = await ctx.confirm(
     'Transkript neu erzeugen?',
-    'Murmel transkribiert die gespeicherte Audiodatei noch einmal, mit Sprache und Fachbegriffen dieser Sitzung. Das bisherige Transkript wird erst ersetzt, wenn der Durchlauf fertig ist.',
+    'Murmel transkribiert die gespeicherte Audiodatei noch einmal, mit Sprache und Fachbegriffen dieser Sitzung. Das bisherige Transkript wird erst ersetzt, wenn der Durchlauf fertig ist.'
+      + (ctx.settings?.stt_engine === 'elevenlabs' ? ` ${ALWAYS_LOCAL}` : ''),
     'Neu erzeugen',
   );
   if (!ok) return;
