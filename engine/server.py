@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -174,6 +176,8 @@ CLOUD_SLOW_S = 2.0  # no final text this long after the release: load the local 
 CLOUD_TIMEOUT_S = 6.0  # no final text this long after the release: the local model takes over
 CLOUD_IDLE_UNLOAD_MIN = 2.0  # with ElevenLabs the local model is only needed now and then, so it goes soon after use
 CLOUD_DETAIL = "ElevenLabs · Cloud"
+CPU_MODEL_NOTE = ("Achtung: Die Grafikkarte ist nicht nutzbar. Murmel nutzt das kleine CPU-Modell, "
+                  "Transkripte werden ungenauer. NVIDIA-Treiber prüfen.")
 IDLE_CHECK_S = 15.0  # how often the idle model is checked for unloading
 LEVEL_INTERVAL_S = 0.1  # mean of the scaled block levels per window
 ALLOWED_ORIGINS = {None, "null", "file://"}
@@ -208,6 +212,21 @@ class _Dictation:
     fallback: bool = False  # ElevenLabs was chosen, but the local model had to do it
     frozen: bool = False  # words of ElevenLabs are in the field: the local text replaces them only on release
     cancelled: bool = False  # Esc: nothing of it may be pasted or saved any more
+    delivering: bool = False  # the finished text is going into the field: too late for Esc
+    done: asyncio.Event = field(default_factory=asyncio.Event)  # after the release: delivered, saved and announced
+    _decision: threading.Lock = field(default_factory=threading.Lock)  # Esc and the paste run in different threads
+
+    def cancel(self) -> bool:
+        """False when the text is already going into the field: then the dictation counts as finished."""
+        with self._decision:
+            self.cancelled = not self.delivering
+            return self.cancelled
+
+    def begin_delivery(self) -> bool:
+        """The last moment for Esc. False when it came before."""
+        with self._decision:
+            self.delivering = not self.cancelled
+            return self.delivering
 
     def feed(self, samples: np.ndarray) -> None:
         if samples.size:
@@ -269,6 +288,7 @@ class Engine:
         self.session_id: int | None = None
         self._dictation: _Dictation | None = None
         self._finishing: _Dictation | None = None  # released, the text of ElevenLabs is still awaited; Esc cancels it
+        self._checked_key: tuple[Path, bytes] | None = None  # account and hash of the ElevenLabs key that passed the check
         self._reload_due = False  # the speech recognition was changed during a dictation
         self._prefetch: asyncio.Task | None = None
         self._session_running = False
@@ -384,13 +404,15 @@ class Engine:
         if old is not None and hasattr(old, "unload"):
             await asyncio.to_thread(old.unload)
         await self._set_state("idle", f"{self.transcriber.model_name} · {self.transcriber.device.upper()}")
-        self._told_note = service.note
-        if service.note or self._stt_info()["fallback"]:
-            await self.broadcast({
-                "type": "notice", "warning": True,
-                "text": service.note or "Achtung: Die Grafikkarte ist nicht nutzbar. Murmel nutzt das kleine CPU-Modell, "
-                        "Transkripte werden ungenauer. NVIDIA-Treiber prüfen.",
-            })
+        self._told_note = ""  # chosen by the user just now: say it even if it is known
+        await self._tell_model_note()
+
+    async def _tell_model_note(self) -> None:
+        """Warn once when the loaded model is not what the user expects, e.g. because the graphics card fails."""
+        note = getattr(self.transcriber, "note", "") or (CPU_MODEL_NOTE if self._stt_info()["fallback"] else "")
+        if note and note != self._told_note:
+            await self.broadcast({"type": "notice", "warning": True, "text": note})
+        self._told_note = note
 
     def _is_wanted(self, service: SttService) -> bool:
         return not self._cloud_on and service.wanted == (self.settings["model"], self.settings["device"])
@@ -416,10 +438,8 @@ class Engine:
         except Exception:  # noqa: BLE001 - the transcription that needs it reports the error
             log.exception("Sprachmodell konnte nicht geladen werden")
             return
-        note = getattr(t, "note", "")  # the graphics card can fail only now, long after the first start
-        if note and note != self._told_note:
-            await self.broadcast({"type": "notice", "warning": True, "text": note})
-        self._told_note = note
+        if t is self.transcriber:
+            await self._tell_model_note()  # the graphics card can fail only now, long after the first start
 
     async def _idle_unload_loop(self) -> None:
         """Ends the model process after the chosen idle time, so Murmel uses little memory while not dictating."""
@@ -477,10 +497,16 @@ class Engine:
             return
         self._started_at = time.monotonic()
         self.hands_free = False
+        # The dictation exists before the first await: a release or Esc that is already waiting finds it.
+        dictation = self._dictation = self._begin_dictation()
+        await self._set_state("recording")
+        if dictation.fallback and not dictation.cancelled:
+            await self._tell_fallback(elevenlabs.ElevenLabsError("no_key"))
+
+    def _begin_dictation(self) -> _Dictation:
         cloud = self._start_cloud()
         if not cloud:
             self._prefetch_model()
-        await self._set_state("recording")
         live = bool(self.settings.get("dictation_live_text", True))
         # A key combination stays held while speaking: Ctrl+V with Win still down would be another shortcut,
         # so combinations get the grey preview instead.
@@ -489,13 +515,19 @@ class Engine:
         t = self.transcriber
         dictation = _new_dictation(live and not typing, t.model_name, t.device)
         dictation.cloud = cloud
+        dictation.fallback = self._cloud_on and not cloud
         if typing:
             dictation.typer = livetype.LiveTyper(output.foreground_window())
         dictation.task = asyncio.create_task(self._cloud_loop(dictation) if cloud else self._dictation_loop(dictation))
-        self._dictation = dictation
-        if self._cloud_on and not cloud:
-            dictation.fallback = True
-            await self._tell_fallback(elevenlabs.ElevenLabsError("no_key"))
+        return dictation
+
+    def _take_audio(self, d: _Dictation) -> None:
+        """The microphone belongs to the current dictation only. A loop of any other one ends here, so it can never
+        take the audio of a later recording or of a session."""
+        if self._dictation is not d:
+            d.stopping = True
+        if not d.stopping:
+            d.feed(self.recorder.drain())
 
     # --- dictation with ElevenLabs -------------------------------------------
     def _start_cloud(self) -> elevenlabs.LiveTranscription | None:
@@ -503,10 +535,7 @@ class Engine:
         key = secretstore.load_key(self.account_dir) if self._cloud_on else None
         if not key:
             return None
-        s = self.settings
-        return elevenlabs.LiveTranscription(
-            key, s["language"], self._require_store().vocabulary(), no_fillers=bool(s.get("remove_fillers")),
-        )
+        return elevenlabs.LiveTranscription(key, self.settings["language"], self._require_store().vocabulary())
 
     async def _cloud_loop(self, d: _Dictation) -> None:
         """While the key is held: send the audio, show the text that comes back. When ElevenLabs fails, the dictation
@@ -533,8 +562,8 @@ class Engine:
     async def _cloud_feed(self, d: _Dictation) -> None:
         while not d.stopping and d.cloud:
             await asyncio.sleep(CLOUD_TICK_S)
-            if not d.stopping and d.cloud:
-                d.feed(self.recorder.drain())
+            if d.cloud:
+                self._take_audio(d)
 
     async def _cloud_show(self, d: _Dictation) -> None:
         committed = list(d.cloud.committed)
@@ -598,9 +627,9 @@ class Engine:
             d.anchor = await asyncio.to_thread(output.caret_rect)
         while not d.stopping:
             await asyncio.sleep(LIVE_TYPE_TICK_S if d.typer else DICTATION_TICK_S)
+            self._take_audio(d)
             if d.stopping:
                 break
-            d.feed(self.recorder.drain())
             if d.failed:
                 continue
             try:
@@ -721,11 +750,13 @@ class Engine:
 
     async def cancel_recording(self) -> None:
         d = self._dictation or self._finishing
-        self._dictation = self._finishing = None
-        if self.recorder.active:
+        if d and not d.cancel():
+            return  # its text is going into the field already, so it is finished and announced as usual
+        if self._dictation:  # otherwise the microphone belongs to a session
             self.recorder.stop()
+        self._dictation = self._finishing = None
         if d:
-            d.stopping = d.cancelled = True  # the loop ends after its current step; Esc does not wait for it
+            d.stopping = True  # the loop ends after its current step; Esc does not wait for it
             if d.cloud:
                 d.cloud.abort()
             await self._clear_live()
@@ -738,18 +769,27 @@ class Engine:
         await self._set_state("idle", "Abgebrochen")
         self._reload_model_if_due()
 
+    async def _end_dictation(self) -> None:
+        """Before the account changes: cancel the dictation. If its text is going into the field already, wait until
+        it is saved in the history of the account it belongs to."""
+        d = self._dictation or self._finishing
+        if d:
+            await self.cancel_recording()
+            if d.delivering:
+                await d.done.wait()
+
     async def stop_recording(self) -> None:
-        if not self.recorder.active:
+        d, self._dictation = self._dictation, None
+        if not d:
             return
         try:
-            await self._finish_recording()
+            await self._finish_recording(d)
         finally:
+            d.done.set()
             self._reload_model_if_due()
 
-    async def _finish_recording(self) -> None:
+    async def _finish_recording(self, d: _Dictation) -> None:
         released = time.perf_counter()
-        d, self._dictation = self._dictation, None
-        d = d or _new_dictation(live=False)
         d.stopping = True  # before the next await, so the loop takes no more audio
         d.feed(self.recorder.stop())
         self.ducker.restore()
@@ -847,7 +887,7 @@ class Engine:
         return self._deliver(
             d.text, d.language or self.settings["language"], samples, duration, released, before_paste=before_paste,
             typer=d.typer if d.typer and d.typer.typed else None,  # nothing typed yet: the normal paste
-            stt_model=d.stt_model, stt_fallback=d.fallback, cancelled=lambda: d.cancelled,
+            stt_model=d.stt_model, stt_fallback=d.fallback, begin_delivery=d.begin_delivery,
         )
 
     def _transcribe_and_paste(self, samples, duration: float, paste: bool = True) -> dict[str, Any] | None:
@@ -862,22 +902,26 @@ class Engine:
     def _deliver(
         self, raw: str, language: str, samples, duration: float, started: float, paste: bool = True,
         before_paste: Callable[[], None] | None = None, typer: livetype.LiveTyper | None = None,
-        stt_model: str = "", stt_fallback: bool = False, cancelled: Callable[[], bool] = lambda: False,
+        stt_model: str = "", stt_fallback: bool = False, begin_delivery: Callable[[], bool] = lambda: True,
     ) -> dict[str, Any] | None:
         """Text pipeline, paste, history. started: when the user let go, so process_ms is the wait they felt: until the
         text is in the field, whatever recognized it. stt_model: empty for the local model.
+        begin_delivery: False when Esc came first; then nothing is pasted and nothing saved.
         typer: text already typed while speaking; then only its end is corrected instead of pasting everything."""
         s = self.settings
         store = self._require_store()
         app, title = self._target
         category = output.categorize(app, title, s["style_apps"])
         processed = self._process_text(raw, polish=True)
-        if not processed.text or cancelled():
+        if not processed.text:
+            return None
+        into_field = paste and (typer is not None or not (s["copy_fallback"] and not output.focused_text_input()))
+        if not begin_delivery():
             return None
         if typer:
             pasted = paste and livetype.edit_field(typer, processed.text, s["restore_clipboard"])
         else:
-            pasted = paste and not (s["copy_fallback"] and not output.focused_text_input())
+            pasted = into_field
             if pasted:
                 if before_paste:
                     before_paste()
@@ -1554,9 +1598,10 @@ class Engine:
         self._require_store()
         return {"stored": secretstore.load_key(self.account_dir) is not None}
 
-    async def api_elevenlabs_key_save(self, key: str) -> dict[str, Any]:
-        """Check the key with ElevenLabs, then keep it encrypted. A key that is right but cannot be used at the moment
-        (no credits left, too many requests) is kept too; `warning` says so."""
+    async def api_elevenlabs_key_check(self, key: str) -> dict[str, Any]:
+        """First step of storing a key: try it with ElevenLabs. Nothing is stored yet, so the user can still cancel.
+        A key that is right but cannot be used at the moment (no credits left, too many requests) passes with a
+        `warning`."""
         self._require_store()
         account_dir, key, warning = self.account_dir, secretstore.clean_key(key), ""
         try:
@@ -1565,8 +1610,18 @@ class Engine:
             if exc.kind not in ("quota", "terms", "busy"):
                 raise ValueError(f"{exc} Der Schlüssel wurde nicht gespeichert.") from None
             warning = f"Schlüssel gespeichert. Achtung: {exc}"
+        self._checked_key = (account_dir, hashlib.sha256(key.encode()).digest())
+        return {"warning": warning}
+
+    async def api_elevenlabs_key_save(self, key: str) -> dict[str, bool]:
+        """Second step: keep the checked key, encrypted."""
+        self._require_store()
+        account_dir, key = self.account_dir, secretstore.clean_key(key)
+        if self._checked_key != (account_dir, hashlib.sha256(key.encode()).digest()):
+            raise ValueError("Der Schlüssel wurde noch nicht geprüft.")
+        self._checked_key = None
         await asyncio.to_thread(secretstore.save_key, account_dir, key)
-        return {"stored": True, "warning": warning}
+        return {"stored": True}
 
     async def api_elevenlabs_key_remove(self) -> dict[str, Any]:
         """Without a key dictations run locally again. Returns the settings, because that may have changed them."""
@@ -1673,8 +1728,7 @@ class Engine:
 
     async def _login_as(self, account, remember: bool) -> dict[str, Any]:
         self._require_no_session()
-        if self.recorder.active or self._finishing:
-            await self.cancel_recording()
+        await self._end_dictation()
         previous = self.settings
         self._activate(account)
         self.accounts.set_active(account.id if remember else None)
@@ -1683,8 +1737,7 @@ class Engine:
 
     async def api_auth_logout(self) -> None:
         self._require_no_session()
-        if self.recorder.active or self._finishing:
-            await self.cancel_recording()
+        await self._end_dictation()
         previous = self.settings
         self._deactivate()
         self.accounts.set_active(None)

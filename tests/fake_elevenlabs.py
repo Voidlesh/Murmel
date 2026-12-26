@@ -23,6 +23,8 @@ class FakeElevenLabs:
         self.error_at_start = ""  # message type sent instead of session_started
         self.error_after_s: tuple[float, str] | None = None  # after so much audio; "" drops the connection
         self.error_on_commit = ""
+        self.terms_error = ""  # message type sent when the request carries keyterms
+        self.terms_error_late = False  # only after the first audio instead of session_started
         self.connections = 0
         self.closed = 0
         self.queries: list[dict] = []
@@ -43,11 +45,17 @@ class FakeElevenLabs:
         self.queries.append(parse_qs(urlsplit(ws.request.path).query))
         try:
             await asyncio.sleep(self.start_delay_s)
+            terms_error = self.terms_error if "keyterms" in self.queries[-1] else ""
             problem = "auth_error" if ws.request.headers.get("xi-api-key") != KEY else self.error_at_start
+            problem = problem or ("" if self.terms_error_late else terms_error)
             if problem:
                 await self._error(ws, problem)
                 return
             await ws.send(json.dumps({"message_type": "session_started", "session_id": "x", "config": {}}))
+            if terms_error:
+                await ws.recv()
+                await self._error(ws, terms_error)
+                return
             await self._session(ws)
         finally:
             self.closed += 1

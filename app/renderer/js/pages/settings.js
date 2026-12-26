@@ -158,25 +158,30 @@ async function chooseStt(engine) {
 
 /** Asks for the user's own key. The engine checks and stores it; the page never gets it back. */
 function editKey(thenSwitch) {
+  let open = true;
   const { el, close } = ctx.modal(`
     <h3>Dein ElevenLabs-Schlüssel</h3>
     <p class="hint-text">Murmel bringt keinen Schlüssel mit, du brauchst einen eigenen: Öffne <a href="${KEY_URL}" target="_blank">elevenlabs.io → API Keys</a>, erstelle einen Schlüssel mit dem Recht „Speech to Text“ und füge ihn hier ein.${thenSwitch ? ' Danach laufen deine Diktate über ElevenLabs.' : ''}</p>
     <form id="key-form"><div class="field top-gap"><label for="key-value">API-Schlüssel</label>
       <input class="input" id="key-value" type="password" autocomplete="off" spellcheck="false" maxlength="200"/></div>
     <p class="hint-text top-gap">Er wird verschlüsselt auf diesem PC gespeichert und gilt nur für deinen Account. Beim Speichern prüft Murmel ihn kurz bei ElevenLabs, ohne Ton zu senden.</p>
-    <div class="modal-actions"><button type="button" class="btn btn-ghost" data-close>Abbrechen</button><button type="submit" class="btn btn-light" id="key-save">Prüfen und speichern</button></div></form>`);
+    <div class="modal-actions"><button type="button" class="btn btn-ghost" data-close>Abbrechen</button><button type="submit" class="btn btn-light" id="key-save">Prüfen und speichern</button></div></form>`, { onClose: () => { open = false; } });
   el.querySelector('#key-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const button = el.querySelector('#key-save');
     button.disabled = true;
+    const key = el.querySelector('#key-value').value;
     try {
-      const { warning } = await ctx.call('elevenlabs_key_save', { key: el.querySelector('#key-value').value });
+      const { warning } = await ctx.call('elevenlabs_key_check', { key });
+      if (!open) return; // cancelled during the check: nothing is stored
+      close(); // from here on there is nothing left to cancel
+      await ctx.call('elevenlabs_key_save', { key });
       keyStored = true;
       if (thenSwitch) await ctx.saveSettings({ stt_engine: 'elevenlabs' });
-      close();
       ctx.toast(warning || (thenSwitch ? 'Schlüssel gespeichert, Diktate laufen jetzt über ElevenLabs' : 'Schlüssel gespeichert'), Boolean(warning));
       render();
     } catch (err) {
+      if (!button.isConnected) render(); // it failed after the dialog was gone
       button.disabled = false;
       ctx.toast(err.message, true);
     }
@@ -200,15 +205,15 @@ function renderStt() {
   const cloud = ctx.settings.stt_engine === 'elevenlabs';
   const text = (sel, value) => { root.querySelector(sel).textContent = value; };
   text('#set-where', cloud
-    ? 'Der Ton deiner Diktate geht zur Erkennung an ElevenLabs. Alles andere bleibt auf diesem PC.'
+    ? 'Der Ton deiner Diktate und die Begriffe aus deinem Wörterbuch gehen zur Erkennung an ElevenLabs. Alles andere bleibt auf diesem PC.'
     : 'Alles läuft auf deinem PC, ohne Cloud und ohne Kosten.');
   root.querySelectorAll('#set-stt button').forEach((b) => {
     b.classList.toggle('active', b.dataset.stt === ctx.settings.stt_engine);
     b.setAttribute('aria-pressed', String(b.dataset.stt === ctx.settings.stt_engine));
   });
   text('#stt-hint', cloud
-    ? 'Dein Ton geht beim Sprechen an ElevenLabs. Das braucht Internet und kostet dein Guthaben dort: laut Preisliste 0,22 $ je Stunde Ton, mit Begriffen im Wörterbuch 0,05 $ mehr (Stand Dezember 2026). Dafür liegt kein Sprachmodell im Speicher. Fällt ElevenLabs aus, erkennt dieser PC das Diktat. Notizen und Importe laufen immer auf diesem PC.'
-    : 'Kostenlos und ohne Internet, das Sprachmodell belegt dafür Speicher und Grafikkarte. ElevenLabs entlastet den PC und ist je nach Rechner schneller. Dafür geht dein Ton ins Internet und jede Stunde kostet Guthaben (laut Preisliste 0,22 $, mit Begriffen im Wörterbuch 0,05 $ mehr, Stand Dezember 2026). Notizen und Importe laufen immer auf diesem PC.');
+    ? 'Dein Ton geht beim Sprechen an ElevenLabs, dazu die Begriffe aus deinem Wörterbuch. Das braucht Internet und kostet dein Guthaben dort: laut Preisliste 0,22 $ je Stunde Ton, mit Begriffen im Wörterbuch 0,05 $ mehr (Stand Dezember 2026). Dafür liegt kein Sprachmodell im Speicher. Fällt ElevenLabs aus, erkennt dieser PC das Diktat. Notizen und Importe laufen immer auf diesem PC.'
+    : 'Kostenlos und ohne Internet, das Sprachmodell belegt dafür Speicher und Grafikkarte. ElevenLabs entlastet den PC und ist je nach Rechner schneller. Dafür gehen dein Ton und die Begriffe aus deinem Wörterbuch ins Internet, und jede Stunde kostet Guthaben (laut Preisliste 0,22 $, mit Begriffen im Wörterbuch 0,05 $ mehr, Stand Dezember 2026). Notizen und Importe laufen immer auf diesem PC.');
   root.querySelector('#key-hint').innerHTML = keyStored
     ? 'Hinterlegt und verschlüsselt gespeichert, nur für deinen Account.'
     : `Nur für ElevenLabs nötig. Du brauchst einen eigenen Schlüssel mit dem Recht „Speech to Text“: <a href="${KEY_URL}" target="_blank">bei ElevenLabs erstellen</a>.`;

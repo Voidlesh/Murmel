@@ -1,11 +1,11 @@
 ## Nächste Version
 
-- **ElevenLabs als Alternative:** Unter Einstellungen → „Diktate erkennen“ schaltest du zwischen „Auf diesem PC“ und „ElevenLabs (Cloud)“ um, ohne Neustart. Mit ElevenLabs liegt kein Sprachmodell im Speicher. Dafür geht der Ton deiner Diktate an ElevenLabs, es braucht Internet und kostet dort Guthaben: laut Preisliste 0,22 $ je Stunde Ton, mit Begriffen im Wörterbuch 0,05 $ mehr (Stand Dezember 2026). Standard bleibt die Erkennung auf deinem PC.
+- **ElevenLabs als Alternative:** Unter Einstellungen → „Diktate erkennen“ schaltest du zwischen „Auf diesem PC“ und „ElevenLabs (Cloud)“ um, ohne Neustart. Mit ElevenLabs liegt kein Sprachmodell im Speicher. Dafür gehen der Ton deiner Diktate und die Begriffe aus deinem Wörterbuch an ElevenLabs, es braucht Internet und kostet dort Guthaben: laut Preisliste 0,22 $ je Stunde Ton, mit Begriffen im Wörterbuch 0,05 $ mehr (Stand Dezember 2026). Standard bleibt die Erkennung auf deinem PC.
 - **Eigener Schlüssel:** Murmel bringt keinen ElevenLabs-Schlüssel mit. Du trägst deinen eigenen ein (Recht „Speech to Text“). Er wird verschlüsselt gespeichert, gilt nur für deinen Account und lässt sich jederzeit entfernen.
 - **Kein Diktat geht verloren:** Ist ElevenLabs nicht erreichbar, der Schlüssel ungültig oder das Guthaben leer, erkennt das lokale Modell die Aufnahme, und Murmel sagt dir, warum. Klappt auch das nicht, bleibt die Aufnahme als Audiodatei erhalten.
 - **Notizen bleiben lokal:** Sitzungen, Importe und „Transkript neu erzeugen“ laufen immer auf deinem PC.
 - **Vergleichen im Verlauf:** Bei jedem neuen Diktat steht, was den Text erkannt hat und wie lange du nach dem Loslassen gewartet hast.
-- **Esc auch nach dem Loslassen:** Solange der Text noch nicht da ist, bricht Esc das Diktat ab.
+- **Esc auch nach dem Loslassen:** Mit ElevenLabs bricht Esc ein Diktat auch dann noch ab, wenn du die Taste schon losgelassen hast und auf den Text wartest.
 
 ## Murmel 1.3.0
 

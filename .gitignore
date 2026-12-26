@@ -19,6 +19,9 @@ engine.log*
 audio/
 accounts/
 
+# Results of scripts/bench_elevenlabs.py: may contain personal dictation
+bench_elevenlabs*.json
+
 # Editor / OS
 .vscode/
 .idea/

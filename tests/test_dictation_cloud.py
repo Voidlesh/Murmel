@@ -432,3 +432,180 @@ def test_an_older_history_gets_the_new_columns_and_keeps_its_entries(tmp_path):
     [item] = new.list_transcripts()
     assert (item["text"], item["stt_model"], item["stt_fallback"]) == ("Alt", "", 0)
     new.close()
+
+
+class SlowClient:
+    """A window of the app: sending to it gives other events their turn, like the real connection."""
+
+    async def send(self, _data) -> None:
+        await asyncio.sleep(0)
+
+
+@pytest.fixture
+def with_window(engine):  # noqa: F811
+    record = engine.broadcast
+    engine.clients = {SlowClient()}
+
+    async def both(msg):
+        await record(msg)
+        await type(engine).broadcast(engine, msg)
+
+    engine.broadcast = both
+
+
+async def start_and_end_at_once(engine, how):  # noqa: F811
+    """The microphone opens slowly: the release or Esc is already waiting when start_recording gives way."""
+    end = engine.stop_recording if how == "stop" else engine.cancel_recording
+    await asyncio.gather(asyncio.create_task(engine.start_recording()), asyncio.create_task(end()))
+    assert engine._dictation is None and engine.state == "idle" and not engine.recorder.active
+
+
+@pytest.mark.parametrize("how", ["stop", "cancel"])
+@pytest.mark.parametrize("mode", ["local", "elevenlabs"])
+def test_a_dictation_ended_while_it_starts_takes_no_audio_of_a_session(
+    engine, cloud, with_window, monkeypatch, mode, how,  # noqa: F811
+):
+    monkeypatch.setattr(server, "SESSION_TICK_S", 0.05)
+    engine.settings = {**engine.settings, "stt_engine": mode}
+
+    async def scenario():
+        await start_and_end_at_once(engine, how)
+        await engine.api_session_start(source="mic")
+        await speak(engine, tone(4))
+        await engine.api_session_stop()
+
+    play(monkeypatch, cloud, scenario)
+
+    assert cloud.audio_s == 0
+    assert sum(c["seconds"] for c in engine.transcriber.calls if not c["draft"]) == pytest.approx(4, abs=0.01)
+
+
+@pytest.mark.parametrize("how", ["stop", "cancel"])
+@pytest.mark.parametrize("mode", ["local", "elevenlabs"])
+def test_a_dictation_ended_while_it_starts_takes_no_audio_of_the_next_one(
+    engine, cloud, with_window, monkeypatch, mode, how,  # noqa: F811
+):
+    monkeypatch.setattr(server, "SttService", lambda *_args: LocalModel())
+    engine.settings = {**engine.settings, "stt_engine": mode}
+
+    async def scenario():
+        await start_and_end_at_once(engine, how)
+        engine.settings = {**engine.settings, "stt_engine": "local"}
+        await engine.start_recording()
+        await speak(engine, tone(4))
+        await engine.stop_recording()
+
+    play(monkeypatch, cloud, scenario)
+
+    assert cloud.audio_s == 0
+    assert last_item(engine)["duration_s"] == 4.0
+
+
+def test_a_loop_never_reads_the_audio_of_another_recording(engine):  # noqa: F811
+    async def scenario():
+        await engine.start_recording()
+        first = engine._dictation
+        engine._dictation = None  # whatever may lose it: the loop has to notice by itself
+        engine.recorder.push(tone(1))
+        await asyncio.sleep(0.1)
+        assert first.chunks == [] and first.task.done()
+        assert engine.recorder.pending.size == 16000
+
+    asyncio.run(scenario())
+
+
+def test_esc_leaves_the_microphone_of_a_session_alone(engine):  # noqa: F811
+    async def scenario():
+        await engine.api_session_start(source="mic")
+        await engine.cancel_recording()
+        await engine.stop_recording()
+        assert engine.recorder.active
+        await engine.api_session_stop()
+
+    asyncio.run(scenario())
+
+
+def test_esc_before_the_paste_leaves_neither_text_nor_entry(engine, cloud, monkeypatch):  # noqa: F811
+    process = engine._process_text
+    monkeypatch.setattr(engine, "_process_text", lambda *a, **k: time.sleep(0.3) or process(*a, **k))
+
+    async def scenario():
+        await engine.start_recording()
+        await speak(engine, tone(1))
+        stop = asyncio.create_task(engine.stop_recording())
+        await asyncio.sleep(0.2)
+        await engine.cancel_recording()
+        await stop
+
+    play(monkeypatch, cloud, scenario)
+
+    assert engine.pasted == [] and engine.store.list_transcripts() == []
+    assert engine.state_detail == "Abgebrochen"
+
+
+@pytest.mark.parametrize("leave", ["esc", "logout"])
+def test_a_text_that_is_already_in_the_field_counts_as_finished(engine, cloud, monkeypatch, leave):  # noqa: F811
+    engine.settings = {**engine.settings, "keep_audio": True, "dictation_live_mode": "overlay"}
+    save, database = audio.save_wav, engine.account_dir / "murmel.db"
+    monkeypatch.setattr(audio, "save_wav", lambda *a: time.sleep(0.3) or save(*a))
+
+    async def scenario():
+        await engine.start_recording()
+        await speak(engine, tone(1))
+        stop = asyncio.create_task(engine.stop_recording())
+        await wait_for(lambda: engine.pasted)
+        await (engine.cancel_recording() if leave == "esc" else engine.api_auth_logout())
+        await stop
+
+    play(monkeypatch, cloud, scenario)
+
+    history = store.Store(database)
+    assert [i["text"] for i in history.list_transcripts()] == engine.pasted == [SENTENCE]
+    history.close()
+    assert last_item(engine)["text"] == SENTENCE
+    assert not any(m.get("detail") == "Abgebrochen" for m in engine.sent)
+
+
+@pytest.mark.parametrize("use", ["fallback", "session"])
+def test_the_small_cpu_model_is_announced_with_elevenlabs_too(engine, cloud, monkeypatch, use):  # noqa: F811
+    monkeypatch.setattr(server, "SESSION_TICK_S", 0.01)
+
+    class NoGraphicsCard(LocalModel):
+        note = ""
+
+        def load(self):
+            super().load()
+            self.model_name, self.device = "small", "cpu"
+
+    engine.transcriber = NoGraphicsCard()
+    cloud.error_at_start = "quota_exceeded"
+
+    async def scenario():
+        for _ in range(2):
+            if use == "fallback":
+                await engine.start_recording()
+                await speak(engine, tone(2))
+                await engine.stop_recording()
+            else:
+                await engine.api_session_start(source="mic")
+                await speak(engine, tone(2))
+                await engine.api_session_stop()
+            await asyncio.sleep(0.05)
+            engine.transcriber.unload()
+
+    play(monkeypatch, cloud, scenario)
+
+    assert sum("Grafikkarte" in text for text in notices(engine)) == 1  # told once, not with every dictation
+
+
+def test_partials_without_a_final_text_go_to_the_local_model(engine, field, cloud, monkeypatch):  # noqa: F811
+    cloud.partials, cloud.segments = ["Hallo", "Hallo Welt das ist ein"], [""]
+
+    async def scenario():
+        await engine.start_recording()
+        await speak(engine, tone(3))
+        await engine.stop_recording()
+
+    play(monkeypatch, cloud, scenario)
+
+    assert "okaler Text" in field.text + "".join(engine.pasted) and last_item(engine)["stt_fallback"]

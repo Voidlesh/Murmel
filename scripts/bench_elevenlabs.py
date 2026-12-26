@@ -1,10 +1,11 @@
-"""Compare a local model with ElevenLabs on recordings with reference texts: wait after the last sound and word errors.
+"""Compare a local model with ElevenLabs on recordings with reference texts: wait after the end of the file and word errors.
 
     .venv\\Scripts\\python.exe scripts\\bench_elevenlabs.py <folder> <references.tsv> large-v3-turbo --key-file <file>
 
 The TSV has no header, two columns (file name, reference text) and UTF-8; the WAV files (16 kHz mono PCM16) lie in the
 folder. Both sides run through the code of the app. ElevenLabs gets the audio in real time, several clips at once; that
-costs credits for the length of all clips. The local model runs afterwards, alone, so the two do not slow each other.
+costs credits for the length of all clips. The wait counts from the end of the file, silence at its end included.
+Wait and word errors cover the clips that both sides recognized; filler words are removed as in the app, for everyone. The local model runs afterwards, alone, so the two do not slow each other.
 The local wait is calculated from measured model times: a piece starts when the app would cut it, and a long dictation
 only waits for the last one. Live text while speaking is left out; it can add up to one draft pass to the local wait.
 The API key is read from the file and nowhere else. Numbers are not normalized ("drei" and "3" count as different).
@@ -16,6 +17,7 @@ import asyncio
 import json
 import statistics
 import sys
+import tempfile
 import time
 import unicodedata
 import wave
@@ -26,15 +28,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from engine import audio, elevenlabs, secretstore, server  # noqa: E402
+from engine import audio, elevenlabs, secretstore, server, textproc  # noqa: E402
 from engine.sttproc import SttService  # noqa: E402
 
 RESULT_TIMEOUT_S = 30.0  # longer than in the app: a slow answer is a measurement here, not a reason to fall back
 
 
 def normalize(text: str) -> list[str]:
-    """Lower case, no punctuation, hyphens split words, ß as ss: the same for every side."""
-    folded = unicodedata.normalize("NFKC", text).casefold()
+    """No filler words, lower case, no punctuation, hyphens split words, ß as ss: the same for every side."""
+    folded = unicodedata.normalize("NFKC", textproc.remove_fillers(text)).casefold()
     return "".join(c if c.isalnum() else "" if c in "'’" else " " for c in folded).split()
 
 
@@ -68,7 +70,7 @@ def read_clips(folder: Path, references: Path) -> list[dict]:
 async def cloud_clip(clip: dict, key: str, args: argparse.Namespace, slots: asyncio.Semaphore) -> dict:
     async with slots:
         samples, tick = clip["samples"], int(server.CLOUD_TICK_S * audio.SAMPLE_RATE)
-        live = elevenlabs.LiveTranscription(key, args.language, args.term, no_fillers=args.no_fillers)
+        live = elevenlabs.LiveTranscription(key, args.language, args.term)
         started = time.perf_counter()
         for end in range(tick, samples.size + tick, tick):  # paced by the clock, so small delays do not add up
             due = started + min(end, samples.size) / audio.SAMPLE_RATE
@@ -126,15 +128,15 @@ def run_local(clips: list[dict], args: argparse.Namespace) -> tuple[list[dict], 
 
 
 def summary(name: str, clips: list[dict], results: list[dict], shared: list[int]) -> dict:
-    """Word errors only over the clips that every side recognized, so all sides are judged on the same words."""
-    waits = [r["wait_s"] for r in results if "error" not in r]
+    """Wait and word errors only over the clips that every side recognized, so all sides are judged on the same ones."""
+    waits = [results[i]["wait_s"] for i in shared]
     words = sum(len(normalize(clips[i]["reference"])) for i in shared)
     errors = sum(word_errors(normalize(clips[i]["reference"]), normalize(results[i]["text"])) for i in shared)
     return {
-        "name": name, "clips": len(waits), "failed": len(results) - len(waits),
+        "name": name, "clips": len(shared), "failed": sum("error" in r for r in results),
         "wait_median_s": round(statistics.median(waits), 3) if waits else None,
         "wait_p90_s": round(percentile(waits, 0.9), 3) if waits else None,
-        "wer_clips": len(shared), "wer_words": words, "wer_errors": errors,
+        "wer_words": words, "wer_errors": errors,
         "wer_percent": round(100 * errors / words, 2) if words else None,
     }
 
@@ -150,8 +152,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--beam", type=int, default=1, help="Genauigkeit des lokalen Modells (Standard der App: 1)")
     parser.add_argument("--parallel", type=int, default=8, help="Clips, die gleichzeitig an ElevenLabs gestreamt werden")
     parser.add_argument("--term", action="append", default=[], help="Wörterbuch-Begriff für beide Seiten (Aufpreis)")
-    parser.add_argument("--no-fillers", action="store_true", help="ElevenLabs lässt Fülllaute weg, wie in der App")
-    parser.add_argument("--out", type=Path, default=Path("bench_elevenlabs.json"), help="Rohtexte und Werte als JSON")
+    parser.add_argument("--out", type=Path, default=Path(tempfile.gettempdir()) / "bench_elevenlabs.json",
+                        help="Rohtexte und Werte als JSON (Standard: Temp-Ordner)")
     return parser.parse_args()
 
 

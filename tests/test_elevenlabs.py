@@ -20,8 +20,8 @@ def run(monkeypatch, fake, scenario):
     return asyncio.run(main())
 
 
-async def dictate(samples, language="de", vocabulary=(), timeout_s=5.0, no_fillers=False) -> str:
-    live = elevenlabs.LiveTranscription(KEY, language, list(vocabulary), no_fillers)
+async def dictate(samples, language="de", vocabulary=(), timeout_s=5.0) -> str:
+    live = elevenlabs.LiveTranscription(KEY, language, list(vocabulary))
     for start in range(0, samples.size, 1600):
         live.feed(samples[start:start + 1600])
     live.finish()
@@ -43,9 +43,8 @@ def test_a_short_dictation_brings_its_text_without_any_partial(monkeypatch):
 
 def test_automatic_language_is_left_to_the_service(monkeypatch):
     fake = FakeElevenLabs()
-    run(monkeypatch, fake, lambda: dictate(tone(1), language="auto", no_fillers=True))
+    run(monkeypatch, fake, lambda: dictate(tone(1), language="auto"))
     assert "language_code" not in fake.queries[0]
-    assert fake.queries[0]["no_verbatim"] == ["true"]
 
 
 def test_a_tiny_rest_is_filled_up_so_it_can_be_committed(monkeypatch):
@@ -158,3 +157,32 @@ def test_the_planner_keeps_every_sample():
     assert np.array_equal(np.concatenate([p for p, _ in pieces]), samples)
     assert sum(commit for _, commit in pieces) == 1
     assert max(p.size for p, _ in pieces) <= SAMPLE_RATE
+
+
+def test_an_empty_final_text_after_partials_is_an_error_not_silence(monkeypatch):
+    fake = FakeElevenLabs()
+    fake.partials, fake.segments = ["Hallo Welt"], [""]
+    with pytest.raises(elevenlabs.ElevenLabsError) as caught:
+        run(monkeypatch, fake, lambda: dictate(tone(3)))
+    assert caught.value.kind == "empty"
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("message", ["invalid_request", "invalid_keyterm"])
+def test_refused_terms_cost_the_terms_not_the_dictation(monkeypatch, message, late):
+    fake = FakeElevenLabs()
+    fake.terms_error, fake.terms_error_late = message, late
+
+    text = run(monkeypatch, fake, lambda: dictate(tone(3), vocabulary=["Murmel"]))
+
+    assert text == "Hallo Welt, das ist ein Test."
+    assert ["keyterms" in q for q in fake.queries] == [True, False]
+    assert fake.manual_commits == [3.0]  # nothing of the audio is missing in the second connection
+
+
+def test_a_refused_request_without_terms_is_not_repeated(monkeypatch):
+    fake = FakeElevenLabs()
+    fake.error_at_start = "invalid_request"
+    with pytest.raises(elevenlabs.ElevenLabsError):
+        run(monkeypatch, fake, lambda: dictate(tone(1)))
+    assert fake.connections == 1

@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -84,13 +85,14 @@ def test_unknown_engines_are_refused(engine, monkeypatch):
 def test_the_key_shows_up_nowhere(engine, monkeypatch, caplog, tmp_path):
     caplog.set_level(logging.DEBUG)
     replies = ask(
-        engine, monkeypatch, ("elevenlabs_key_save", {"key": f"  {KEY}\n"}), ("elevenlabs_status", {}),
+        engine, monkeypatch, ("elevenlabs_key_check", {"key": f"  {KEY}\n"}), ("elevenlabs_key_save", {"key": f"  {KEY}\n"}),
+        ("elevenlabs_status", {}),
         ("set_settings", {"patch": {"stt_engine": "elevenlabs"}}), ("get_settings", {}), ("auth_status", {}),
         ("status", {}), ("elevenlabs_key_save", {"key": KEY, "extra": KEY}),
     )
 
-    assert json.loads(replies[0])["result"] == {"stored": True, "warning": ""}
-    assert json.loads(replies[1])["result"] == {"stored": True}
+    assert json.loads(replies[0])["result"] == {"warning": ""}
+    assert json.loads(replies[1])["result"] == json.loads(replies[2])["result"] == {"stored": True}
     assert engine.settings["stt_engine"] == "elevenlabs"
     assert KEY not in "".join(replies) + json.dumps(engine.sent)
     # the fake server lives in this process, so only the loggers of the engine and of its connection count
@@ -103,8 +105,8 @@ def test_the_key_shows_up_nowhere(engine, monkeypatch, caplog, tmp_path):
 
 def test_a_refused_key_is_not_stored(engine, monkeypatch):
     replies = ask(
-        engine, monkeypatch, ("elevenlabs_key_save", {"key": "falscher-schluessel-123"}),
-        ("elevenlabs_key_save", {"key": "mit leer zeichen und mehr"}), ("elevenlabs_status", {}),
+        engine, monkeypatch, ("elevenlabs_key_check", {"key": "falscher-schluessel-123"}),
+        ("elevenlabs_key_check", {"key": "mit leer zeichen und mehr"}), ("elevenlabs_status", {}),
     )
     assert "nicht gespeichert" in json.loads(replies[0])["error"] and "falscher" not in replies[0]
     assert "error" in json.loads(replies[1])
@@ -114,9 +116,52 @@ def test_a_refused_key_is_not_stored(engine, monkeypatch):
 def test_a_key_without_credits_is_stored_with_a_warning(engine, monkeypatch):
     fake = FakeElevenLabs()
     fake.error_at_start = "quota_exceeded"
-    [reply] = ask(engine, monkeypatch, ("elevenlabs_key_save", {"key": KEY}), fake=fake)
-    assert "Guthaben" in json.loads(reply)["result"]["warning"]
+    replies = ask(
+        engine, monkeypatch, ("elevenlabs_key_check", {"key": KEY}), ("elevenlabs_key_save", {"key": KEY}), fake=fake,
+    )
+    assert "Guthaben" in json.loads(replies[0])["result"]["warning"]
     assert secretstore.load_key(engine.account_dir) == KEY
+
+
+def test_checking_stores_nothing_and_only_a_checked_key_can_be_stored(engine, monkeypatch):
+    replies = ask(
+        engine, monkeypatch, ("elevenlabs_key_save", {"key": KEY}), ("elevenlabs_key_check", {"key": KEY}),
+        ("elevenlabs_status", {}), ("elevenlabs_key_save", {"key": KEY + "0"}),
+    )
+    assert "error" in json.loads(replies[0]) and "error" in json.loads(replies[3])
+    assert json.loads(replies[2])["result"] == {"stored": False}
+    assert not (engine.account_dir / secretstore.KEY_FILE).exists()
+
+
+DIALOG = """
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const body = src.slice(src.indexOf('function editKey'), src.indexOf('async function removeKey'));
+const calls = [];
+let submit, release, onClose;
+const ctx = {
+  modal: (_html, options = {}) => { onClose = options.onClose || (() => {});
+    return { el: { querySelector: (s) => (s === '#key-form' ? { addEventListener: (_e, f) => { submit = f; } } : { value: 'x' }) }, close: () => onClose() }; },
+  call: (method) => { calls.push(method); return new Promise((r) => { release = () => r({ warning: '' }); if (calls.length > 1) release(); }); },
+  saveSettings: async (patch) => { calls.push(patch.stt_engine); }, toast: () => {},
+};
+const editKey = new Function('ctx', 'KEY_URL', 'render', `let keyStored = false; ${body}; return editKey`)(ctx, '', () => {});
+editKey(true);
+const done = submit({ preventDefault() {} });
+if (process.argv[2] === 'cancel') onClose();
+release();
+done.then(() => console.log(calls.join(' ')));
+"""
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs Node.js")
+@pytest.mark.parametrize("answer, calls", [
+    ("wait", "elevenlabs_key_check elevenlabs_key_save elevenlabs"), ("cancel", "elevenlabs_key_check"),
+])
+def test_cancelling_the_dialog_during_the_check_stores_and_switches_nothing(answer, calls):
+    page = ROOT / "app/renderer/js/pages/settings.js"
+    out = subprocess.run(["node", "-e", DIALOG, str(page), answer], capture_output=True, text=True, timeout=30)
+    assert out.stdout.strip() == calls, out.stderr
 
 
 def test_removing_the_key_switches_back_to_the_local_model(engine, monkeypatch):
